@@ -67,16 +67,26 @@ class _PerammanParcelAppState extends State<PerammanParcelApp> {
 
   @override
   Widget build(BuildContext context) {
+    final initialState = context.read<AppState>();
+    final startRoute = initialState.isAuthenticated
+        ? _dashboardRouteFor(initialState.currentRole!)
+        : AppRoutes.splash;
+
     return MaterialApp(
       navigatorKey: _navigatorKey,
       title: 'Peramman Parcel Service',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.light(),
-      initialRoute: AppRoutes.splash,
+      initialRoute: startRoute,
       onGenerateRoute: (settings) {
         final state = context.read<AppState>();
         final route = settings.name ?? AppRoutes.splash;
         final args = settings.arguments;
+
+        if (state.isAuthenticated &&
+            (route == AppRoutes.login || route == AppRoutes.splash)) {
+          return _deniedRoute(state.currentRole!);
+        }
 
         // Role-based access guard for protected routes
         final isProtectedAdmin = route.startsWith('/admin/');
@@ -119,13 +129,22 @@ class _PerammanParcelAppState extends State<PerammanParcelApp> {
     );
   }
 
+  String _dashboardRouteFor(UserRole activeRole) => switch (activeRole) {
+        UserRole.admin => AppRoutes.adminDashboard,
+        UserRole.manager => AppRoutes.managerDashboard,
+        UserRole.collector => AppRoutes.collectorDashboard,
+      };
+
   MaterialPageRoute<void> _deniedRoute(UserRole activeRole) {
     final home = switch (activeRole) {
       UserRole.admin => const AdminDashboardScreen(),
       UserRole.manager => const ManagerDashboardScreen(),
       UserRole.collector => const CollectorDashboardScreen(),
     };
-    return MaterialPageRoute(builder: (_) => home);
+    return MaterialPageRoute(
+      settings: RouteSettings(name: _dashboardRouteFor(activeRole)),
+      builder: (_) => home,
+    );
   }
 
   Widget _buildScreen(String route, Object? args) {
@@ -144,8 +163,11 @@ class _PerammanParcelAppState extends State<PerammanParcelApp> {
           initialRole: args is UserRole ? args : UserRole.admin,
         );
       case AppRoutes.resetPassword:
+        final map = args is Map<String, dynamic> ? args : null;
         return ResetPasswordScreen(
-          contact: args is String ? args : 'admin@peramman.com',
+          contact: map?['contact'] as String? ??
+              (args is String ? args : 'admin@peramman.com'),
+          initialOtp: map?['otp'] as String?,
         );
       case AppRoutes.rulesRegulations:
         return const RulesRegulationsScreen();

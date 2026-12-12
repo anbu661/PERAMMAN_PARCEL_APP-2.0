@@ -57,10 +57,40 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
+    if not password or not stored_hash:
+        return False
     parts = stored_hash.split(":")
-    if len(parts) == 3:
-        algo, salt, expected_hex = parts
-        if algo == "scrypt" and hasattr(hashlib, "scrypt"):
+    try:
+        if len(parts) == 3:
+            algo, salt, expected_hex = parts
+            if not salt or not expected_hex:
+                return False
+            if algo == "scrypt" and hasattr(hashlib, "scrypt"):
+                derived = hashlib.scrypt(
+                    password.encode("utf-8"),
+                    salt=salt.encode("utf-8"),
+                    n=16384,
+                    r=8,
+                    p=1,
+                    dklen=64,
+                )
+                return hmac.compare_digest(derived.hex(), expected_hex)
+            if algo == "pbkdf2":
+                derived = hashlib.pbkdf2_hmac(
+                    "sha256",
+                    password.encode("utf-8"),
+                    salt.encode("utf-8"),
+                    PBKDF2_ITERATIONS,
+                    dklen=64,
+                )
+                return hmac.compare_digest(derived.hex(), expected_hex)
+            return False
+
+        # Backward compatibility with legacy salt:hex scrypt hashes from Node backend
+        if len(parts) == 2 and hasattr(hashlib, "scrypt"):
+            salt, expected_hex = parts
+            if not salt or not expected_hex:
+                return False
             derived = hashlib.scrypt(
                 password.encode("utf-8"),
                 salt=salt.encode("utf-8"),
@@ -70,27 +100,8 @@ def verify_password(password: str, stored_hash: str) -> bool:
                 dklen=64,
             )
             return hmac.compare_digest(derived.hex(), expected_hex)
-        if algo == "pbkdf2":
-            derived = hashlib.pbkdf2_hmac(
-                "sha256", password.encode("utf-8"), salt.encode("utf-8"), PBKDF2_ITERATIONS, dklen=64
-            )
-            return hmac.compare_digest(derived.hex(), expected_hex)
+    except (ValueError, TypeError):
         return False
-
-    # Backward compatibility with legacy salt:hex scrypt hashes from Node backend
-    if len(parts) == 2 and hasattr(hashlib, "scrypt"):
-        salt, expected_hex = parts
-        if not salt or not expected_hex:
-            return False
-        derived = hashlib.scrypt(
-            password.encode("utf-8"),
-            salt=salt.encode("utf-8"),
-            n=16384,
-            r=8,
-            p=1,
-            dklen=64,
-        )
-        return hmac.compare_digest(derived.hex(), expected_hex)
     return False
 
 
@@ -163,7 +174,13 @@ def verify_supabase_jwt(token: str) -> dict | None:
             decode_kwargs["issuer"] = issuer
 
         if alg == "HS256" and jwt_secret:
-            return jwt.decode(token, jwt_secret, algorithms=["HS256"], **decode_kwargs)
+            return jwt.decode(
+                token,
+                jwt_secret,
+                algorithms=["HS256"],
+                leeway=10,
+                **decode_kwargs,
+            )
 
         jwks_client = _get_jwks_client()
         if jwks_client is not None:
@@ -172,6 +189,7 @@ def verify_supabase_jwt(token: str) -> dict | None:
                 token,
                 signing_key.key,
                 algorithms=["ES256", "RS256", "EdDSA"],
+                leeway=10,
                 **decode_kwargs,
             )
     except Exception:

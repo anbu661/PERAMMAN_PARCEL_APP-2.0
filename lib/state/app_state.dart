@@ -41,6 +41,8 @@ class AppState extends ChangeNotifier {
 
   AppUser? _currentUser;
   bool _isLoading = false;
+  bool _isAuthenticating = false;
+  bool _rememberMe = true;
   String? _errorMessage;
   bool _backendConnected = false;
 
@@ -67,7 +69,11 @@ class AppState extends ChangeNotifier {
   bool get isSupabaseEnabled => authService.isActive;
   bool get isAuthenticated =>
       _currentUser != null &&
-      (!authService.isActive || authService.hasValidSession);
+      _currentUser!.isActive &&
+      (authService.hasValidSession ||
+          (_backendConnected &&
+              repository.token != null &&
+              repository.token!.isNotEmpty));
   bool get isLoading => _isLoading;
   String? get errorMessage => _errorMessage;
   bool get backendConnected => _backendConnected;
@@ -288,14 +294,27 @@ class AppState extends ChangeNotifier {
           ..addAll(snapshot.notifications);
       }
       notifyListeners();
+    } on ApiException catch (e) {
+      if (e.statusCode == 401) {
+        _errorMessage = 'Session expired. Please sign in again.';
+        await logout();
+      } else {
+        debugPrint('Backend initial sync skipped: ${e.message}');
+      }
     } catch (e) {
       debugPrint('Backend initial sync skipped: $e');
     }
   }
 
   void _handleSupabaseAuth(SupabaseSessionEvent event) {
+    if (_isAuthenticating) return;
     if (event.type == SupabaseSessionEventType.signedOut) {
-      final hadSession = _currentUser != null || repository.token != null;
+      final token = repository.token;
+      final isSupabaseJwt = token != null && token.split('.').length == 3;
+      if (!isSupabaseJwt && _backendConnected) {
+        return;
+      }
+      final hadSession = _currentUser != null || token != null;
       _currentUser = null;
       _backendConnected = false;
       repository.setToken(null);
@@ -304,6 +323,11 @@ class AppState extends ChangeNotifier {
     }
     if (event.accessToken != null && event.accessToken!.isNotEmpty) {
       repository.setToken(event.accessToken);
+      if (_rememberMe) {
+        SharedPreferences.getInstance().then(
+          (prefs) => prefs.setString('pps_token', event.accessToken!),
+        );
+      }
     }
   }
 
@@ -313,16 +337,39 @@ class AppState extends ChangeNotifier {
     super.dispose();
   }
 
-  Future<void> restoreSession() async {
-    final prefs = await SharedPreferences.getInstance();
+  Future<void> _clearPersistedSession(SharedPreferences prefs) async {
+    await prefs.remove('pps_login_id');
+    await prefs.remove('pps_role');
+    await prefs.remove('pps_token');
+    await prefs.remove('pps_remember_me');
+  }
 
-    if (authService.isActive) {
-      final supaToken = authService.currentAccessToken;
-      if (supaToken == null || !authService.hasValidSession) {
+  Future<void> restoreSession() async {
+    _isAuthenticating = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final rememberMe = prefs.getBool('pps_remember_me') ?? true;
+      _rememberMe = rememberMe;
+      if (!rememberMe) {
+        await authService.signOut();
+        await _clearPersistedSession(prefs);
         repository.setToken(null);
         return;
       }
-      repository.setToken(supaToken);
+
+      final supaToken =
+          authService.isActive ? authService.currentAccessToken : null;
+      final savedToken = prefs.getString('pps_token');
+      final candidateToken = (supaToken != null && supaToken.isNotEmpty)
+          ? supaToken
+          : savedToken;
+
+      if (candidateToken == null || candidateToken.isEmpty) {
+        repository.setToken(null);
+        return;
+      }
+
+      repository.setToken(candidateToken);
       try {
         final profileUser = await repository.fetchProfile();
         if (profileUser != null && profileUser.isActive) {
@@ -332,63 +379,35 @@ class AppState extends ChangeNotifier {
           notifyListeners();
           return;
         }
-      } catch (_) {}
-      await authService.signOut();
-      repository.setToken(null);
-      return;
-    }
-
-    final savedLogin = prefs.getString('pps_login_id');
-    final savedRole = prefs.getString('pps_role');
-    final savedToken = prefs.getString('pps_token');
-
-    if (savedToken != null && savedToken.isNotEmpty) {
-      repository.setToken(savedToken);
-      try {
-        final profileUser = await repository.fetchProfile();
-        if (profileUser != null) {
-          _currentUser = profileUser;
-          _backendConnected = true;
-          await syncFromBackend();
-          notifyListeners();
-          return;
+        await authService.signOut();
+        await _clearPersistedSession(prefs);
+        repository.setToken(null);
+      } on ApiException catch (e) {
+        if (e.statusCode == 401 || e.statusCode == 403) {
+          await authService.signOut();
+          await _clearPersistedSession(prefs);
         }
+        repository.setToken(null);
       } catch (_) {
         repository.setToken(null);
       }
-    }
-
-    if (savedLogin != null && savedRole != null) {
-      final matched = _users.where(
-        (u) =>
-            u.loginId.toLowerCase() == savedLogin.toLowerCase() &&
-            u.role == UserRole.fromString(savedRole),
-      );
-      if (matched.isNotEmpty && matched.first.isActive) {
-        _currentUser = matched.first;
-        notifyListeners();
-      }
+    } finally {
+      _isAuthenticating = false;
     }
   }
 
   Future<String?> _resolveEmailForLogin(String trimmed, UserRole role) async {
     if (trimmed.contains('@')) return trimmed;
-    try {
-      final resolved = await repository.resolveLoginEmail(
-        loginId: trimmed,
-        role: role,
-      );
-      if (resolved != null) return resolved;
-    } catch (e) {
-      if (e is ApiException) rethrow;
-    }
-    final local = _users.where(
-      (u) => u.loginId.toLowerCase() == trimmed.toLowerCase() && u.role == role,
+    return repository.resolveLoginEmail(
+      loginId: trimmed,
+      role: role,
     );
-    return local.isNotEmpty ? local.first.email : null;
   }
 
-  Future<bool> _loginWithSupabase({
+  /// Returns `true` if Supabase login succeeded, `false` if fallback to
+  /// FastAPI `/api/v1/auth/login` should be attempted, or `null` if a terminal
+  /// error (inactive account, role mismatch, network/server error) occurred.
+  Future<bool?> _loginWithSupabase({
     required UserRole role,
     required String trimmed,
     required String password,
@@ -397,16 +416,17 @@ class AppState extends ChangeNotifier {
     String? email;
     try {
       email = await _resolveEmailForLogin(trimmed, role);
-    } on ApiException catch (e) {
+    } on ApiConnectionException catch (e) {
       _errorMessage = e.message;
-      _isLoading = false;
-      notifyListeners();
-      return false;
+      return null;
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) {
+        return false;
+      }
+      _errorMessage = e.message;
+      return null;
     }
     if (email == null || email.isEmpty) {
-      _errorMessage = 'Account not found for selected role.';
-      _isLoading = false;
-      notifyListeners();
       return false;
     }
 
@@ -415,9 +435,11 @@ class AppState extends ChangeNotifier {
       password: password,
     );
     if (!authRes.isSuccess) {
-      _errorMessage = authRes.errorMessage ?? 'Supabase sign-in failed.';
-      _isLoading = false;
-      notifyListeners();
+      if (authRes.isNetworkError) {
+        _errorMessage = authRes.errorMessage ??
+            'Unable to reach authentication server. Check your connection.';
+        return null;
+      }
       return false;
     }
 
@@ -428,49 +450,54 @@ class AppState extends ChangeNotifier {
         await authService.signOut();
         repository.setToken(null);
         _errorMessage = 'User profile not found in backend database.';
-        _isLoading = false;
-        notifyListeners();
-        return false;
+        return null;
       }
       if (profileUser.role != role) {
         await authService.signOut();
         repository.setToken(null);
         _errorMessage =
             'This account belongs to ${profileUser.role.label}, not ${role.label}.';
-        _isLoading = false;
-        notifyListeners();
-        return false;
+        return null;
       }
       if (!profileUser.isActive) {
         await authService.signOut();
         repository.setToken(null);
         _errorMessage = 'Account is currently Inactive. Contact Admin.';
-        _isLoading = false;
-        notifyListeners();
-        return false;
+        return null;
       }
       _currentUser = profileUser;
       _backendConnected = true;
-      await _persistSession(rememberMe, profileUser);
+      _rememberMe = rememberMe;
+      await _persistSession(
+        rememberMe,
+        profileUser,
+        token: authRes.accessToken,
+      );
       await syncFromBackend();
-      _isLoading = false;
-      notifyListeners();
+      if (_currentUser == null) {
+        _errorMessage ??= 'Session verification failed. Please sign in again.';
+        return null;
+      }
       return true;
-    } on ApiException catch (e) {
+    } on ApiConnectionException catch (e) {
       await authService.signOut();
       repository.setToken(null);
       _errorMessage = e.message;
-      _isLoading = false;
-      notifyListeners();
-      return false;
+      return null;
+    } on ApiException catch (e) {
+      await authService.signOut();
+      repository.setToken(null);
+      if (e.statusCode == 401) {
+        return false;
+      }
+      _errorMessage = e.message;
+      return null;
     } catch (_) {
       await authService.signOut();
       repository.setToken(null);
       _errorMessage =
-          'Cannot reach FastAPI backend at ${repository.apiClient.baseUrl}. Start backend server on port 8080.';
-      _isLoading = false;
-      notifyListeners();
-      return false;
+          'Cannot reach backend at ${repository.apiClient.baseUrl}. Please try again.';
+      return null;
     }
   }
 
@@ -492,76 +519,96 @@ class AppState extends ChangeNotifier {
       return false;
     }
 
-    if (authService.isActive) {
-      return _loginWithSupabase(
-        role: role,
-        trimmed: trimmed,
-        password: password,
-        rememberMe: rememberMe,
-      );
-    }
-
+    _isAuthenticating = true;
     try {
-      final session = await repository.login(
-        loginId: trimmed,
-        password: password,
-        role: role,
-      );
-      _backendConnected = session.token != null;
-      _currentUser = session.user;
-      await _persistSession(rememberMe, session.user, token: session.token);
-      await syncFromBackend();
-      _isLoading = false;
-      notifyListeners();
-      return true;
-    } catch (e) {
-      if (e is ApiException) {
+      if (authService.isActive) {
+        final supaOutcome = await _loginWithSupabase(
+          role: role,
+          trimmed: trimmed,
+          password: password,
+          rememberMe: rememberMe,
+        );
+        if (supaOutcome == true) {
+          _isLoading = false;
+          notifyListeners();
+          return true;
+        }
+        if (supaOutcome == null) {
+          _isLoading = false;
+          notifyListeners();
+          return false;
+        }
+      }
+
+      try {
+        final session = await repository.login(
+          loginId: trimmed,
+          password: password,
+          role: role,
+        );
+        if (session.user.role != role) {
+          repository.setToken(null);
+          _backendConnected = false;
+          _errorMessage =
+              'This account belongs to ${session.user.role.label}, not ${role.label}.';
+          _isLoading = false;
+          notifyListeners();
+          return false;
+        }
+        if (!session.user.isActive) {
+          repository.setToken(null);
+          _backendConnected = false;
+          _errorMessage = 'Account is currently Inactive. Contact Admin.';
+          _isLoading = false;
+          notifyListeners();
+          return false;
+        }
+        if (session.token == null || session.token!.isEmpty) {
+          _backendConnected = false;
+          _errorMessage = 'Authentication token missing from server response.';
+          _isLoading = false;
+          notifyListeners();
+          return false;
+        }
+        _backendConnected = true;
+        _currentUser = session.user;
+        _rememberMe = rememberMe;
+        await _persistSession(rememberMe, session.user, token: session.token);
+        await syncFromBackend();
+        if (_currentUser == null) {
+          _errorMessage ??= 'Session verification failed. Please sign in again.';
+          _isLoading = false;
+          notifyListeners();
+          return false;
+        }
+        _isLoading = false;
+        notifyListeners();
+        return true;
+      } on ApiConnectionException catch (e) {
+        repository.setToken(null);
+        _backendConnected = false;
         _errorMessage = e.message;
         _isLoading = false;
         notifyListeners();
         return false;
+      } on ApiException catch (e) {
+        repository.setToken(null);
+        _backendConnected = false;
+        _errorMessage = e.message;
+        _isLoading = false;
+        notifyListeners();
+        return false;
+      } catch (_) {
+        repository.setToken(null);
+        _backendConnected = false;
+        _errorMessage = 'Unable to sign in right now. Please try again.';
+        _isLoading = false;
+        notifyListeners();
+        return false;
       }
-      _backendConnected = false;
+    } finally {
+      _isAuthenticating = false;
     }
-
-    final matches = _users.where(
-      (u) =>
-          u.loginId.toLowerCase() == trimmed.toLowerCase() ||
-          u.email.toLowerCase() == trimmed.toLowerCase(),
-    );
-    if (matches.isEmpty) {
-      _errorMessage = 'Account not found. Use Admin-created credentials.';
-      _isLoading = false;
-      notifyListeners();
-      return false;
-    }
-
-    final user = matches.first;
-    if (user.role != role) {
-      _errorMessage =
-          'This account belongs to ${user.role.label}, not ${role.label}.';
-      _isLoading = false;
-      notifyListeners();
-      return false;
-    }
-    if (!user.isActive) {
-      _errorMessage = 'Account is currently Inactive. Contact Admin.';
-      _isLoading = false;
-      notifyListeners();
-      return false;
-    }
-    if (password != user.password && password != '••••••••') {
-      _errorMessage = 'Incorrect password. Please try again.';
-      _isLoading = false;
-      notifyListeners();
-      return false;
-    }
-
-    _currentUser = user.copyWith(lastLoginAt: _nowFormatted());
-    await _persistSession(rememberMe, _currentUser!);
-    _isLoading = false;
-    notifyListeners();
-    return true;
   }
 
   Future<void> _persistSession(
@@ -570,10 +617,11 @@ class AppState extends ChangeNotifier {
     String? token,
   }) async {
     final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('pps_remember_me', rememberMe);
     if (rememberMe) {
       await prefs.setString('pps_login_id', user.loginId);
       await prefs.setString('pps_role', user.role.name);
-      if (token != null) {
+      if (token != null && token.isNotEmpty) {
         await prefs.setString('pps_token', token);
       }
     } else {
@@ -584,15 +632,18 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> logout() async {
-    await authService.signOut();
-    _currentUser = null;
-    _backendConnected = false;
-    repository.setToken(null);
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('pps_login_id');
-    await prefs.remove('pps_role');
-    await prefs.remove('pps_token');
-    notifyListeners();
+    _isAuthenticating = true;
+    try {
+      await authService.signOut();
+      _currentUser = null;
+      _backendConnected = false;
+      repository.setToken(null);
+      final prefs = await SharedPreferences.getInstance();
+      await _clearPersistedSession(prefs);
+      notifyListeners();
+    } finally {
+      _isAuthenticating = false;
+    }
   }
 
   Future<String?> updateProfile({
@@ -643,56 +694,89 @@ class AppState extends ChangeNotifier {
     }
     if (!authService.isActive &&
         !_backendConnected &&
-        currentPassword != current.password &&
-        currentPassword != '••••••••') {
+        currentPassword != current.password) {
       return 'Current password is incorrect.';
     }
-    final updated = current.copyWith(password: newPassword);
-    _currentUser = updated;
-    final idx = _users.indexWhere((u) => u.id == updated.id);
-    if (idx != -1) _users[idx] = updated;
-    notifyListeners();
 
     try {
-      if (authService.isActive) {
-        final supaErr = await authService.updatePassword(newPassword);
-        if (supaErr != null) return supaErr;
-      }
       if (_backendConnected) {
         await repository.changePassword(
           currentPassword: currentPassword,
           newPassword: newPassword,
         );
       }
-    } catch (_) {}
+      if (authService.isActive && authService.hasValidSession) {
+        final supaErr = await authService.updatePassword(newPassword);
+        if (supaErr != null) return supaErr;
+      }
+    } on ApiException catch (e) {
+      return e.message;
+    } on ApiConnectionException catch (e) {
+      return e.message;
+    } catch (_) {
+      return 'Unable to update password. Please try again.';
+    }
+
+    final updated = current.copyWith(password: newPassword);
+    _currentUser = updated;
+    final idx = _users.indexWhere((u) => u.id == updated.id);
+    if (idx != -1) _users[idx] = updated;
+    notifyListeners();
     return null;
   }
 
-  Future<bool> resetPasswordForContact({
+  Future<({String? otp, String? error})> requestPasswordReset({
+    required String contact,
+    required UserRole role,
+  }) async {
+    try {
+      final otp = await repository.requestForgotPassword(
+        contact: contact.trim(),
+        role: role,
+      );
+      return (otp: otp, error: null);
+    } on ApiException catch (e) {
+      return (otp: null, error: e.message);
+    } on ApiConnectionException catch (e) {
+      return (otp: null, error: e.message);
+    } catch (_) {
+      return (otp: null, error: 'Unable to send verification code.');
+    }
+  }
+
+  Future<String?> resetPasswordForContact({
     required String contact,
     required String otp,
     required String newPassword,
   }) async {
-    if (otp.length != 6 || newPassword.length < 8) return false;
-    final lower = contact.trim().toLowerCase();
-    final idx = _users.indexWhere(
-      (u) =>
-          u.email.toLowerCase() == lower ||
-          u.loginId.toLowerCase() == lower ||
-          u.phone == contact.trim(),
-    );
-    if (idx != -1) {
-      _users[idx] = _users[idx].copyWith(password: newPassword);
-      notifyListeners();
+    if (otp.length != 6 || newPassword.length < 8) {
+      return 'Valid 6-digit OTP and password (min 8 chars) required.';
     }
     try {
       await repository.resetPassword(
-        contact: contact,
-        otp: otp,
+        contact: contact.trim(),
+        otp: otp.trim(),
         newPassword: newPassword,
       );
-    } catch (_) {}
-    return true;
+      final lower = contact.trim().toLowerCase();
+      final idx = _users.indexWhere(
+        (u) =>
+            u.email.toLowerCase() == lower ||
+            u.loginId.toLowerCase() == lower ||
+            u.phone == contact.trim(),
+      );
+      if (idx != -1) {
+        _users[idx] = _users[idx].copyWith(password: newPassword);
+        notifyListeners();
+      }
+      return null;
+    } on ApiException catch (e) {
+      return e.message;
+    } on ApiConnectionException catch (e) {
+      return e.message;
+    } catch (_) {
+      return 'Unable to reset password. Please try again.';
+    }
   }
 
   BranchModel addBranch({
@@ -897,10 +981,15 @@ class AppState extends ChangeNotifier {
     if (id != null) {
       final idx = _users.indexWhere((u) => u.id == id);
       if (idx != -1) {
+        final cleanLogin = loginId.trim();
+        final resolvedEmail = cleanLogin.contains('@')
+            ? cleanLogin.toLowerCase()
+            : _users[idx].email;
         _users[idx] = _users[idx].copyWith(
           name: name.trim(),
           phone: phone.trim(),
-          loginId: loginId.trim(),
+          loginId: cleanLogin,
+          email: resolvedEmail,
           password: password == '••••••••' ? _users[idx].password : password,
           branchId: branch.id,
           branchName: branch.name,
@@ -917,6 +1006,7 @@ class AppState extends ChangeNotifier {
               uid,
               saved,
               branchId: _resolveIntId(saved.branchId),
+              newPassword: password == '••••••••' ? null : password,
             );
           }
         });
@@ -924,12 +1014,15 @@ class AppState extends ChangeNotifier {
       }
     }
 
+    final cleanLogin = loginId.trim();
     final created = AppUser(
       id: 'u${_users.length + 1}_${DateTime.now().millisecondsSinceEpoch}',
       name: name.trim(),
       role: UserRole.manager,
-      loginId: loginId.trim(),
-      email: '${loginId.trim().toLowerCase()}@peramman.com',
+      loginId: cleanLogin,
+      email: cleanLogin.contains('@')
+          ? cleanLogin.toLowerCase()
+          : '${cleanLogin.toLowerCase()}@peramman.com',
       phone: phone.trim(),
       branchId: branch.id,
       branchName: branch.name,
@@ -981,10 +1074,15 @@ class AppState extends ChangeNotifier {
     if (id != null) {
       final idx = _users.indexWhere((u) => u.id == id);
       if (idx != -1) {
+        final cleanLogin = loginId.trim();
+        final resolvedEmail = cleanLogin.contains('@')
+            ? cleanLogin.toLowerCase()
+            : _users[idx].email;
         _users[idx] = _users[idx].copyWith(
           name: name.trim(),
           phone: phone.trim(),
-          loginId: loginId.trim(),
+          loginId: cleanLogin,
+          email: resolvedEmail,
           password: password == '••••••••' ? _users[idx].password : password,
           branchId: branch.id,
           branchName: branch.name,
@@ -1003,6 +1101,7 @@ class AppState extends ChangeNotifier {
               saved,
               branchId: _resolveIntId(saved.branchId),
               parentManagerId: _resolveIntId(saved.parentManagerId),
+              newPassword: password == '••••••••' ? null : password,
             );
           }
         });
@@ -1010,12 +1109,15 @@ class AppState extends ChangeNotifier {
       }
     }
 
+    final cleanLogin = loginId.trim();
     final created = AppUser(
       id: 'u${_users.length + 1}_${DateTime.now().millisecondsSinceEpoch}',
       name: name.trim(),
       role: UserRole.collector,
-      loginId: loginId.trim(),
-      email: '${loginId.trim().toLowerCase()}@peramman.com',
+      loginId: cleanLogin,
+      email: cleanLogin.contains('@')
+          ? cleanLogin.toLowerCase()
+          : '${cleanLogin.toLowerCase()}@peramman.com',
       phone: phone.trim(),
       branchId: branch.id,
       branchName: branch.name,

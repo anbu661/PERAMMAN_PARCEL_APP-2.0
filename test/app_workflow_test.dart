@@ -99,10 +99,60 @@ class _FakeParcelRepository extends ParcelRepository {
       );
 }
 
+class _RejectedSupabaseAuthService extends SupabaseAuthService {
+  @override
+  bool get isActive => true;
+
+  @override
+  bool get hasValidSession => false;
+
+  @override
+  Stream<SupabaseSessionEvent> get onAuthStateChange =>
+      const Stream<SupabaseSessionEvent>.empty();
+
+  @override
+  Future<SupabaseAuthResult> signInWithPassword({
+    required String email,
+    required String password,
+  }) async =>
+      const SupabaseAuthResult(errorMessage: 'Invalid login credentials');
+}
+
+class _UnavailableParcelRepository extends ParcelRepository {
+  _UnavailableParcelRepository(super.apiClient);
+
+  @override
+  Future<AuthSessionResult> login({
+    required String loginId,
+    required String password,
+    required UserRole role,
+  }) async =>
+      throw ApiException('Backend unavailable', 503);
+}
+
 void main() {
   setUp(() {
     TestWidgetsFlutterBinding.ensureInitialized();
     SharedPreferences.setMockInitialValues({});
+  });
+
+  test('Supabase/legacy auth failure falls back to demo credentials', () async {
+    final apiClient = ApiClient(baseUrl: 'http://127.0.0.1:1');
+    final repository = _UnavailableParcelRepository(apiClient);
+    final state = AppState(
+      apiClient: apiClient,
+      repository: repository,
+      authService: _RejectedSupabaseAuthService(),
+    );
+
+    final ok = await state.login(
+      role: UserRole.manager,
+      loginId: 'M01_karthik',
+      password: 'Peramman@123',
+    );
+
+    expect(ok, isTrue);
+    expect(state.currentRole, UserRole.manager);
   });
 
   testWidgets(

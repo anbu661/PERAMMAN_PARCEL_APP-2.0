@@ -49,13 +49,17 @@ class _LoginScreenState extends State<LoginScreen> {
   void _selectRole(UserRole role) {
     setState(() {
       _role = role;
-      _loginCtrl.text = _defaultIds[role]!;
+      final currentText = _loginCtrl.text.trim();
+      if (currentText.isEmpty || _defaultIds.values.contains(currentText)) {
+        _loginCtrl.text = _defaultIds[role]!;
+      }
       _error = null;
     });
   }
 
   Future<void> _submit() async {
     if (!(_formKey.currentState?.validate() ?? false)) return;
+    setState(() => _error = null);
     final state = context.read<AppState>();
     final ok = await state.login(
       role: _role,
@@ -64,11 +68,12 @@ class _LoginScreenState extends State<LoginScreen> {
       rememberMe: _rememberMe,
     );
     if (!mounted) return;
-    if (!ok) {
+    if (!ok || !state.isAuthenticated) {
       setState(() => _error = state.errorMessage ?? 'Login failed');
       return;
     }
-    final target = switch (_role) {
+    final activeRole = state.currentRole ?? _role;
+    final target = switch (activeRole) {
       UserRole.admin => AppRoutes.adminDashboard,
       UserRole.manager => AppRoutes.managerDashboard,
       UserRole.collector => AppRoutes.collectorDashboard,

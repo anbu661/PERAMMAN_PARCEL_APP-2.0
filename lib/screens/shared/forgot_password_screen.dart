@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 import '../../core/constants/app_routes.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_typography.dart';
 import '../../data/models/models.dart';
+import '../../state/app_state.dart';
 import '../../widgets/common_widgets.dart';
 
 class ForgotPasswordScreen extends StatefulWidget {
@@ -18,11 +20,13 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
   final _formKey = GlobalKey<FormState>();
   late UserRole _role;
   late TextEditingController _contactCtrl;
+  bool _submitting = false;
+  String? _error;
 
   static const Map<UserRole, String> _defaults = {
     UserRole.admin: 'admin@peramman.com',
-    UserRole.manager: 'manager@peramman.com',
-    UserRole.collector: 'collector@peramman.com',
+    UserRole.manager: 'karthik@peramman.com',
+    UserRole.collector: 'aravind@peramman.com',
   };
 
   @override
@@ -36,6 +40,31 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
   void dispose() {
     _contactCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _sendCode() async {
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    final res = await context.read<AppState>().requestPasswordReset(
+          contact: _contactCtrl.text.trim(),
+          role: _role,
+        );
+    if (!mounted) return;
+    setState(() => _submitting = false);
+    if (res.error != null) {
+      setState(() => _error = res.error);
+      return;
+    }
+    Navigator.of(context).pushNamed(
+      AppRoutes.resetPassword,
+      arguments: {
+        'contact': _contactCtrl.text.trim(),
+        if (res.otp != null) 'otp': res.otp,
+      },
+    );
   }
 
   @override
@@ -126,21 +155,17 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
                                   ],
                                 ),
                               ),
+                              if (_error != null) ...[
+                                const SizedBox(height: 12),
+                                InlineBanner(message: _error!, isError: true),
+                              ],
                               const SizedBox(height: 18),
                               PrimaryButton(
                                 label: 'Send Verification Code',
                                 icon: Icons.arrow_forward,
                                 pill: true,
-                                onPressed: () {
-                                  if (!(_formKey.currentState?.validate() ??
-                                      false)) {
-                                    return;
-                                  }
-                                  Navigator.of(context).pushNamed(
-                                    AppRoutes.resetPassword,
-                                    arguments: _contactCtrl.text.trim(),
-                                  );
-                                },
+                                isLoading: _submitting,
+                                onPressed: _sendCode,
                               ),
                             ],
                           ),

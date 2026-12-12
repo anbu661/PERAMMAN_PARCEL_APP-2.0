@@ -22,10 +22,12 @@ class SupabaseAuthResult {
   const SupabaseAuthResult({
     this.accessToken,
     this.errorMessage,
+    this.isNetworkError = false,
   });
 
   final String? accessToken;
   final String? errorMessage;
+  final bool isNetworkError;
 
   bool get isSuccess => errorMessage == null && accessToken != null;
 }
@@ -86,10 +88,20 @@ class SupabaseAuthService {
       }
       return SupabaseAuthResult(accessToken: token);
     } on AuthException catch (e) {
-      return SupabaseAuthResult(errorMessage: e.message);
+      final lower = e.message.toLowerCase();
+      final isNet = lower.contains('socket') ||
+          lower.contains('failed host lookup') ||
+          lower.contains('clientexception') ||
+          lower.contains('timeout') ||
+          lower.contains('network');
+      return SupabaseAuthResult(
+        errorMessage: e.message,
+        isNetworkError: isNet,
+      );
     } catch (_) {
       return const SupabaseAuthResult(
         errorMessage: 'Unable to reach Supabase authentication server.',
+        isNetworkError: true,
       );
     }
   }

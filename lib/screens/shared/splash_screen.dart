@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 import '../../core/constants/app_routes.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_typography.dart';
 import '../../data/models/models.dart';
+import '../../state/app_state.dart';
 import '../../widgets/common_widgets.dart';
 
 class SplashScreen extends StatelessWidget {
@@ -119,6 +121,19 @@ class SplashScreen extends StatelessWidget {
                             ),
                             child: ElevatedButton(
                               onPressed: () {
+                                final state = context.read<AppState>();
+                                if (state.isAuthenticated) {
+                                  final target = switch (state.currentRole!) {
+                                    UserRole.admin => AppRoutes.adminDashboard,
+                                    UserRole.manager =>
+                                      AppRoutes.managerDashboard,
+                                    UserRole.collector =>
+                                      AppRoutes.collectorDashboard,
+                                  };
+                                  Navigator.of(context)
+                                      .pushReplacementNamed(target);
+                                  return;
+                                }
                                 Navigator.of(context).pushReplacementNamed(
                                   AppRoutes.login,
                                   arguments: initialRole,

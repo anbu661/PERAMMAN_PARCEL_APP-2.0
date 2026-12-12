@@ -7,6 +7,7 @@ class ApiEndpoints {
   static const String login = '/api/v1/auth/login';
   static const String resolveLogin = '/api/v1/auth/resolve-login';
   static const String changePassword = '/api/v1/auth/change-password';
+  static const String forgotPassword = '/api/v1/auth/forgot-password';
   static const String resetPassword = '/api/v1/auth/reset-password';
   static const String profile = '/api/v1/profile';
   static const String branches = '/api/v1/branches';
@@ -119,6 +120,17 @@ class ParcelRepository {
       'currentPassword': currentPassword,
       'newPassword': newPassword,
     });
+  }
+
+  Future<String?> requestForgotPassword({
+    required String contact,
+    required UserRole role,
+  }) async {
+    final res = await apiClient.post(ApiEndpoints.forgotPassword, {
+      'contact': contact,
+      'role': role.name,
+    });
+    return res['verificationCode']?.toString();
   }
 
   Future<void> resetPassword({
@@ -246,14 +258,19 @@ class ParcelRepository {
     AppUser user, {
     int? branchId,
     int? parentManagerId,
+    String? newPassword,
   }) async {
     await apiClient.put('${ApiEndpoints.users}/$userId', {
       'name': user.name,
+      'loginId': user.loginId,
+      'email': user.email,
       'phone': user.phone,
       'branchId': branchId,
       if (parentManagerId != null) 'parentManagerId': parentManagerId,
       if (user.assignedShopName != null)
         'assignedShopName': user.assignedShopName,
+      if (newPassword != null && newPassword.isNotEmpty)
+        'password': newPassword,
       'status': user.status,
     });
   }

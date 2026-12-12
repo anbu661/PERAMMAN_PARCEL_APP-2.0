@@ -687,16 +687,18 @@ def health(db: Session = Depends(get_db)):
 
 @app.post("/api/v1/auth/resolve-login")
 def resolve_login_email(body: ResolveLoginBody, db: Session = Depends(get_db)):
-    normalized = body.loginId.strip()
+    normalized = body.loginId.strip().lower()
     role = body.role.strip().lower()
+    if not normalized:
+        raise HTTPException(status_code=400, detail="Login ID is required.")
     user = (
         db.query(User)
         .filter(
             or_(
-                func.lower(User.login_id) == normalized.lower(),
-                func.lower(User.email) == normalized.lower(),
+                func.lower(User.login_id) == normalized,
+                func.lower(User.email) == normalized,
             ),
-            User.role == role,
+            func.lower(User.role) == role,
         )
         .first()
     )
@@ -712,39 +714,69 @@ def resolve_login_email(body: ResolveLoginBody, db: Session = Depends(get_db)):
 
 @app.post("/api/v1/auth/login")
 def login(body: LoginBody, db: Session = Depends(get_db)):
-    normalized = body.loginId.strip()
+    normalized = body.loginId.strip().lower()
     role = body.role.strip().lower()
+    if not normalized or not body.password:
+        raise HTTPException(status_code=400, detail="Login ID and password are required.")
+
     user = (
         db.query(User)
         .filter(
             or_(
-                User.login_id == normalized,
-                User.email == normalized,
-                User.email == normalized.lower(),
+                func.lower(User.login_id) == normalized,
+                func.lower(User.email) == normalized,
             ),
-            User.role == role,
+            func.lower(User.role) == role,
         )
         .first()
     )
+    env_admin_pass = os.getenv("ADMIN_PASSCODE", "").strip()
+
+    def _verify_for(target: User) -> bool:
+        if target.password_hash and verify_password(body.password, target.password_hash):
+            return True
+        if target.role == "admin" and env_admin_pass:
+            return hmac.compare_digest(body.password, env_admin_pass)
+        return False
+
     if not user:
+        other = (
+            db.query(User)
+            .filter(
+                or_(
+                    func.lower(User.login_id) == normalized,
+                    func.lower(User.email) == normalized,
+                )
+            )
+            .first()
+        )
+        if other and _verify_for(other):
+            raise HTTPException(
+                status_code=403,
+                detail=f"This account belongs to {other.role.title()}, not {role.title()}.",
+            )
         raise HTTPException(status_code=401, detail="Invalid credentials for selected role.")
     if user.status != "Active":
         raise HTTPException(status_code=403, detail="Account is deactivated. Contact Admin.")
 
-    env_admin_pass = os.getenv("ADMIN_PASSCODE", "").strip()
-    valid = False
-    if user.role == "admin" and env_admin_pass:
-        valid = hmac.compare_digest(body.password, env_admin_pass)
-    elif user.password_hash:
-        valid = verify_password(body.password, user.password_hash)
-    else:
+    if not user.password_hash and not (user.role == "admin" and env_admin_pass):
         raise HTTPException(
             status_code=403,
             detail="First-time password setup required. Claim a password via POST /api/v1/auth/claim-password.",
         )
 
-    if not valid:
+    if not _verify_for(user):
         raise HTTPException(status_code=401, detail="Incorrect password. Please try again.")
+
+    if not user.supabase_auth_id and len(body.password) >= 6 and "@" in (user.email or ""):
+        synced_id = sync_supabase_auth_user(
+            email=user.email,
+            password=body.password,
+            role=user.role,
+            name=user.name,
+        )
+        if synced_id:
+            user.supabase_auth_id = synced_id
 
     user.last_login_at = utcnow()
     db.commit()
@@ -766,13 +798,16 @@ def login(body: LoginBody, db: Session = Depends(get_db)):
 def claim_password(body: ClaimPasswordBody, db: Session = Depends(get_db)):
     if len(body.password) < 8:
         raise HTTPException(status_code=400, detail="Password must be at least 8 characters.")
-    normalized = body.loginId.strip()
+    normalized = body.loginId.strip().lower()
     role = body.role.strip().lower()
     user = (
         db.query(User)
         .filter(
-            or_(User.login_id == normalized, User.email == normalized),
-            User.role == role,
+            or_(
+                func.lower(User.login_id) == normalized,
+                func.lower(User.email) == normalized,
+            ),
+            func.lower(User.role) == role,
         )
         .first()
     )
@@ -857,9 +892,16 @@ def forgot_password(body: ForgotPasswordBody, db: Session = Depends(get_db)):
     q = (body.contact or body.identifier or "").strip()
     if not q:
         raise HTTPException(status_code=400, detail="Registered email, Login ID, or phone is required.")
-    query = db.query(User).filter(or_(User.email == q, User.login_id == q, User.phone == q))
+    q_lower = q.lower()
+    query = db.query(User).filter(
+        or_(
+            func.lower(User.email) == q_lower,
+            func.lower(User.login_id) == q_lower,
+            User.phone == q,
+        )
+    )
     if body.role and body.role.strip():
-        query = query.filter(User.role == body.role.strip().lower())
+        query = query.filter(func.lower(User.role) == body.role.strip().lower())
     user = query.first()
     if not user:
         raise HTTPException(status_code=404, detail="No registered account found for that contact.")
@@ -887,7 +929,14 @@ def reset_password(body: ResetPasswordBody, db: Session = Depends(get_db)):
     q = (body.contact or body.identifier or "").strip()
     if not q or len(body.newPassword) < 8:
         raise HTTPException(status_code=400, detail="Valid contact, OTP, and password (min 8 chars) required.")
-    user = db.query(User).filter(or_(User.login_id == q, User.email == q, User.phone == q)).first()
+    q_lower = q.lower()
+    user = db.query(User).filter(
+        or_(
+            func.lower(User.login_id) == q_lower,
+            func.lower(User.email) == q_lower,
+            User.phone == q,
+        )
+    ).first()
     if not user:
         raise HTTPException(status_code=404, detail="Account not found.")
     latest = (
@@ -1102,9 +1151,12 @@ def create_user(
     if role not in ("manager", "collector"):
         raise HTTPException(status_code=400, detail="Role must be manager or collector.")
 
-    email = str(payload.get("email") or "").strip()
+    email = str(payload.get("email") or "").strip().lower()
     if not email:
-        email = login_id if "@" in login_id else f"{login_id.lower()}@peramman.com"
+        email = login_id.lower() if "@" in login_id else f"{login_id.lower()}@peramman.com"
+    existing_login = db.query(User).filter(func.lower(User.login_id) == login_id.lower()).first()
+    if existing_login:
+        raise HTTPException(status_code=409, detail="Login ID already exists.")
     mgr_id = payload.get("parentManagerId") or payload.get("managerId")
     u = User(
         uid=f"local_{login_id}_{secrets.token_hex(4)}",
@@ -1149,10 +1201,21 @@ def update_user(
         raise HTTPException(status_code=404, detail="User not found.")
     if payload.get("name"):
         u.name = str(payload["name"]).strip()
+    if payload.get("loginId"):
+        new_login = str(payload["loginId"]).strip()
+        if new_login.lower() != u.login_id.lower():
+            clash = (
+                db.query(User)
+                .filter(func.lower(User.login_id) == new_login.lower(), User.id != u.id)
+                .first()
+            )
+            if clash:
+                raise HTTPException(status_code=409, detail="Login ID already exists.")
+        u.login_id = new_login
     if "phone" in payload:
         u.phone = str(payload.get("phone") or "").strip()
     if payload.get("email"):
-        u.email = str(payload["email"]).strip()
+        u.email = str(payload["email"]).strip().lower()
     if payload.get("status") in ("Active", "Inactive"):
         u.status = payload["status"]
     if "branchId" in payload:
@@ -1160,7 +1223,27 @@ def update_user(
     if "parentManagerId" in payload or "managerId" in payload:
         mgr = payload.get("parentManagerId") if "parentManagerId" in payload else payload.get("managerId")
         u.manager_id = int(mgr) if mgr else None
-    db.commit()
+
+    new_password = str(payload.get("password") or "")
+    if new_password:
+        if len(new_password) < 6:
+            raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+        u.password_hash = hash_password(new_password)
+
+    if new_password or payload.get("email") or payload.get("name"):
+        u.supabase_auth_id = sync_supabase_auth_user(
+            email=u.email,
+            password=new_password or None,
+            role=u.role,
+            name=u.name,
+            existing_auth_id=u.supabase_auth_id,
+        )
+
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Login ID already exists.")
     db.refresh(u)
     branch_map = {b.id: b for b in db.query(Branch).all()}
     user_map = {x.id: x for x in db.query(User).all()}

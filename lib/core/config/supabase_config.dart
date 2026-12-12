@@ -1,6 +1,6 @@
 /// Public client configuration for Supabase Auth.
 /// Supply at build/run time with:
-///   --dart-define=SUPABASE_URL=https://llarhagjvpdhwrzqkegk.supabase.co
+///   --dart-define=SUPABASE_URL=https://puxtsifhgakhkxviqhzy.supabase.co
 ///   --dart-define=SUPABASE_PUBLISHABLE_KEY=sb_publishable_...
 ///
 /// Never embed Supabase secret keys or database passwords in Flutter.
@@ -9,12 +9,12 @@ class SupabaseConfig {
 
   static const String url = String.fromEnvironment(
     'SUPABASE_URL',
-    defaultValue: 'https://llarhagjvpdhwrzqkegk.supabase.co',
+    defaultValue: 'https://puxtsifhgakhkxviqhzy.supabase.co',
   );
   static const String _publishableEnv =
       String.fromEnvironment(
     'SUPABASE_PUBLISHABLE_KEY',
-    defaultValue: 'sb_publishable_oyZQE5na6MCiZIOrjmrUqw_pcxGx9-d',
+    defaultValue: 'sb_publishable_f4Ack6C57Ei7Vss29B3Srw_elZ-1GMF',
   );
   static const String _legacyAnonEnv =
       String.fromEnvironment('SUPABASE_ANON_KEY');

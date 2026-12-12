@@ -7,9 +7,14 @@ import '../../state/app_state.dart';
 import '../../widgets/common_widgets.dart';
 
 class ResetPasswordScreen extends StatefulWidget {
-  const ResetPasswordScreen({super.key, required this.contact});
+  const ResetPasswordScreen({
+    super.key,
+    required this.contact,
+    this.initialOtp,
+  });
 
   final String contact;
+  final String? initialOtp;
 
   @override
   State<ResetPasswordScreen> createState() => _ResetPasswordScreenState();
@@ -17,10 +22,18 @@ class ResetPasswordScreen extends StatefulWidget {
 
 class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
   final _formKey = GlobalKey<FormState>();
-  final _otpCtrl = TextEditingController(text: '482910');
+  late final TextEditingController _otpCtrl;
   final _pwdCtrl = TextEditingController();
   final _confirmCtrl = TextEditingController();
   bool _done = false;
+  bool _submitting = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _otpCtrl = TextEditingController(text: widget.initialOtp ?? '');
+  }
 
   @override
   void dispose() {
@@ -32,15 +45,24 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
 
   Future<void> _submit() async {
     if (!(_formKey.currentState?.validate() ?? false)) return;
-    final ok = await context.read<AppState>().resetPasswordForContact(
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    final err = await context.read<AppState>().resetPasswordForContact(
           contact: widget.contact,
           otp: _otpCtrl.text.trim(),
           newPassword: _pwdCtrl.text,
         );
     if (!mounted) return;
-    if (ok) {
-      setState(() => _done = true);
-    }
+    setState(() {
+      _submitting = false;
+      if (err == null) {
+        _done = true;
+      } else {
+        _error = err;
+      }
+    });
   }
 
   @override
@@ -141,6 +163,10 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
                           ],
                         ),
                       ),
+                      if (_error != null) ...[
+                        const SizedBox(height: 16),
+                        InlineBanner(message: _error!, isError: true),
+                      ],
                       if (_done) ...[
                         const SizedBox(height: 16),
                         Container(
@@ -183,6 +209,7 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
                       PrimaryButton(
                         label: 'Reset Password',
                         pill: true,
+                        isLoading: _submitting,
                         onPressed: _submit,
                       ),
                     ],

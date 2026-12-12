@@ -59,14 +59,14 @@ _is_transaction_pooler = _parsed_db.port == 6543
 _engine_kwargs: dict = {"future": True}
 if _parsed_db.scheme.startswith("postgres"):
     _engine_kwargs["connect_args"] = {"connect_timeout": 10}
-if _is_transaction_pooler:
-    # Supabase Transaction Pooler (PgBouncer port 6543) shares backend connections per transaction.
-    _engine_kwargs["poolclass"] = NullPool
-else:
-    _engine_kwargs["pool_pre_ping"] = True
-    _engine_kwargs["pool_recycle"] = 300
-    _engine_kwargs["pool_size"] = 5
-    _engine_kwargs["max_overflow"] = 5
+    if _is_transaction_pooler:
+        # Supabase Transaction Pooler (PgBouncer port 6543) shares backend connections per transaction.
+        _engine_kwargs["poolclass"] = NullPool
+    else:
+        _engine_kwargs["pool_pre_ping"] = True
+        _engine_kwargs["pool_recycle"] = 300
+        _engine_kwargs["pool_size"] = 5
+        _engine_kwargs["max_overflow"] = 5
 
 engine = create_engine(DATABASE_URL, **_engine_kwargs)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, future=True)
