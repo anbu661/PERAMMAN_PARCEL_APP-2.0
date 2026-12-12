@@ -25,6 +25,7 @@ class AppState extends ChangeNotifier {
     ApiClient? apiClient,
     ParcelRepository? repository,
     SupabaseAuthService? authService,
+    this.allowOfflineDemoFallback = false,
   })  : apiClient = apiClient ?? ApiClient(),
         repository = repository ?? ParcelRepository(apiClient ?? ApiClient()),
         authService = authService ?? SupabaseAuthService() {
@@ -35,6 +36,7 @@ class AppState extends ChangeNotifier {
   final ApiClient apiClient;
   final ParcelRepository repository;
   final SupabaseAuthService authService;
+  final bool allowOfflineDemoFallback;
   StreamSubscription<SupabaseSessionEvent>? _authSub;
   final Map<String, String> _serverIds = {};
   Future<void> _mutationQueue = Future<void>.value();
@@ -43,6 +45,7 @@ class AppState extends ChangeNotifier {
   bool _isLoading = false;
   bool _isAuthenticating = false;
   bool _rememberMe = true;
+  bool _requiresPasswordSetup = false;
   String? _errorMessage;
   bool _backendConnected = false;
 
@@ -73,8 +76,10 @@ class AppState extends ChangeNotifier {
       (authService.hasValidSession ||
           (_backendConnected &&
               repository.token != null &&
-              repository.token!.isNotEmpty));
+              repository.token!.isNotEmpty) ||
+          allowOfflineDemoFallback);
   bool get isLoading => _isLoading;
+  bool get requiresPasswordSetup => _requiresPasswordSetup;
   String? get errorMessage => _errorMessage;
   bool get backendConnected => _backendConnected;
 
@@ -417,9 +422,15 @@ class AppState extends ChangeNotifier {
     try {
       email = await _resolveEmailForLogin(trimmed, role);
     } on ApiConnectionException catch (e) {
+      if (allowOfflineDemoFallback) {
+        return false;
+      }
       _errorMessage = e.message;
       return null;
     } on ApiException catch (e) {
+      if (allowOfflineDemoFallback) {
+        return false;
+      }
       if (e.statusCode == 404) {
         return false;
       }
@@ -509,6 +520,7 @@ class AppState extends ChangeNotifier {
   }) async {
     _isLoading = true;
     _errorMessage = null;
+    _requiresPasswordSetup = false;
     notifyListeners();
 
     final trimmed = loginId.trim();
@@ -585,6 +597,14 @@ class AppState extends ChangeNotifier {
         notifyListeners();
         return true;
       } on ApiConnectionException catch (e) {
+        if (allowOfflineDemoFallback) {
+          return _loginOfflineDemo(
+            role: role,
+            trimmed: trimmed,
+            password: password,
+            rememberMe: rememberMe,
+          );
+        }
         repository.setToken(null);
         _backendConnected = false;
         _errorMessage = e.message;
@@ -592,13 +612,38 @@ class AppState extends ChangeNotifier {
         notifyListeners();
         return false;
       } on ApiException catch (e) {
+        if (allowOfflineDemoFallback) {
+          return _loginOfflineDemo(
+            role: role,
+            trimmed: trimmed,
+            password: password,
+            rememberMe: rememberMe,
+          );
+        }
         repository.setToken(null);
         _backendConnected = false;
-        _errorMessage = e.message;
+        final lower = e.message.toLowerCase();
+        if (e.statusCode == 403 &&
+            (lower.contains('first-time password') ||
+                lower.contains('claim-password'))) {
+          _requiresPasswordSetup = true;
+          _errorMessage =
+              'First-time password setup required. Please set your password to continue.';
+        } else {
+          _errorMessage = e.message;
+        }
         _isLoading = false;
         notifyListeners();
         return false;
       } catch (_) {
+        if (allowOfflineDemoFallback) {
+          return _loginOfflineDemo(
+            role: role,
+            trimmed: trimmed,
+            password: password,
+            rememberMe: rememberMe,
+          );
+        }
         repository.setToken(null);
         _backendConnected = false;
         _errorMessage = 'Unable to sign in right now. Please try again.';
@@ -606,6 +651,117 @@ class AppState extends ChangeNotifier {
         notifyListeners();
         return false;
       }
+    } finally {
+      _isAuthenticating = false;
+    }
+  }
+
+  Future<bool> _loginOfflineDemo({
+    required UserRole role,
+    required String trimmed,
+    required String password,
+    required bool rememberMe,
+  }) async {
+    final matches = _users.where(
+      (u) =>
+          u.loginId.toLowerCase() == trimmed.toLowerCase() ||
+          u.email.toLowerCase() == trimmed.toLowerCase(),
+    );
+    if (matches.isEmpty) {
+      _errorMessage = 'Account not found. Use Admin-created credentials.';
+      _isLoading = false;
+      notifyListeners();
+      return false;
+    }
+    final user = matches.first;
+    if (user.role != role) {
+      _errorMessage =
+          'This account belongs to ${user.role.label}, not ${role.label}.';
+      _isLoading = false;
+      notifyListeners();
+      return false;
+    }
+    if (!user.isActive) {
+      _errorMessage = 'Account is currently Inactive. Contact Admin.';
+      _isLoading = false;
+      notifyListeners();
+      return false;
+    }
+    if (password != user.password) {
+      _errorMessage = 'Incorrect password. Please try again.';
+      _isLoading = false;
+      notifyListeners();
+      return false;
+    }
+    _backendConnected = false;
+    _currentUser = user.copyWith(lastLoginAt: _nowFormatted());
+    _rememberMe = rememberMe;
+    await _persistSession(rememberMe, _currentUser!);
+    _isLoading = false;
+    notifyListeners();
+    return true;
+  }
+
+  Future<bool> claimFirstTimePassword({
+    required UserRole role,
+    required String loginId,
+    required String password,
+    bool rememberMe = true,
+  }) async {
+    final trimmed = loginId.trim();
+    if (trimmed.isEmpty || password.length < 8) {
+      _errorMessage = 'Login ID and password (min 8 characters) are required.';
+      notifyListeners();
+      return false;
+    }
+
+    _isLoading = true;
+    _errorMessage = null;
+    notifyListeners();
+
+    _isAuthenticating = true;
+    try {
+      final session = await repository.claimFirstTimePassword(
+        loginId: trimmed,
+        password: password,
+        role: role,
+      );
+      if (session.token == null || session.token!.isEmpty) {
+        _errorMessage = 'Authentication token missing from server response.';
+        _isLoading = false;
+        notifyListeners();
+        return false;
+      }
+      _requiresPasswordSetup = false;
+      _backendConnected = true;
+      _currentUser = session.user;
+      _rememberMe = rememberMe;
+      await _persistSession(rememberMe, session.user, token: session.token);
+      await syncFromBackend();
+      _isLoading = false;
+      notifyListeners();
+      return true;
+    } on ApiConnectionException catch (e) {
+      repository.setToken(null);
+      _backendConnected = false;
+      _errorMessage = e.message;
+      _isLoading = false;
+      notifyListeners();
+      return false;
+    } on ApiException catch (e) {
+      repository.setToken(null);
+      _backendConnected = false;
+      _errorMessage = e.message;
+      _isLoading = false;
+      notifyListeners();
+      return false;
+    } catch (_) {
+      repository.setToken(null);
+      _backendConnected = false;
+      _errorMessage = 'Unable to set password right now. Please try again.';
+      _isLoading = false;
+      notifyListeners();
+      return false;
     } finally {
       _isAuthenticating = false;
     }

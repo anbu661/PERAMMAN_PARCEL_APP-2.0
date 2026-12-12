@@ -69,16 +69,143 @@ class _LoginScreenState extends State<LoginScreen> {
     );
     if (!mounted) return;
     if (!ok || !state.isAuthenticated) {
+      if (state.requiresPasswordSetup) {
+        setState(() => _error = state.errorMessage);
+        await _showFirstTimePasswordDialog();
+        return;
+      }
       setState(() => _error = state.errorMessage ?? 'Login failed');
       return;
     }
-    final activeRole = state.currentRole ?? _role;
+    _navigateToDashboard(state.currentRole ?? _role);
+  }
+
+  void _navigateToDashboard(UserRole activeRole) {
     final target = switch (activeRole) {
       UserRole.admin => AppRoutes.adminDashboard,
       UserRole.manager => AppRoutes.managerDashboard,
       UserRole.collector => AppRoutes.collectorDashboard,
     };
     Navigator.of(context).pushNamedAndRemoveUntil(target, (_) => false);
+  }
+
+  Future<void> _showFirstTimePasswordDialog() async {
+    final formKey = GlobalKey<FormState>();
+    final pwdCtrl = TextEditingController(
+      text: _pwdCtrl.text.length >= 8 ? _pwdCtrl.text : '',
+    );
+    final confirmCtrl = TextEditingController(
+      text: _pwdCtrl.text.length >= 8 ? _pwdCtrl.text : '',
+    );
+    String? dialogError;
+    bool busy = false;
+
+    final claimed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            return AlertDialog(
+              title: const Text('First-Time Password Setup'),
+              content: Form(
+                key: formKey,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Set an initial password (min 8 characters) for ${_loginCtrl.text.trim()}.',
+                      style: AppTypography.bodySm(
+                          color: AppColors.onSurfaceVariant),
+                    ),
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      controller: pwdCtrl,
+                      obscureText: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Password',
+                        hintText: 'Minimum 8 characters',
+                      ),
+                      validator: (v) => (v == null || v.length < 8)
+                          ? 'Minimum 8 characters required'
+                          : null,
+                    ),
+                    const SizedBox(height: 10),
+                    TextFormField(
+                      controller: confirmCtrl,
+                      obscureText: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Confirm Password',
+                      ),
+                      validator: (v) =>
+                          v != pwdCtrl.text ? 'Passwords do not match' : null,
+                    ),
+                    if (dialogError != null) ...[
+                      const SizedBox(height: 10),
+                      InlineBanner(message: dialogError!, isError: true),
+                    ],
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: busy ? null : () => Navigator.of(ctx).pop(false),
+                  child: const Text('Cancel'),
+                ),
+                ElevatedButton(
+                  onPressed: busy
+                      ? null
+                      : () async {
+                          if (!(formKey.currentState?.validate() ?? false)) {
+                            return;
+                          }
+                          setModalState(() {
+                            busy = true;
+                            dialogError = null;
+                          });
+                          final appState = context.read<AppState>();
+                          final ok = await appState.claimFirstTimePassword(
+                            role: _role,
+                            loginId: _loginCtrl.text,
+                            password: pwdCtrl.text,
+                            rememberMe: _rememberMe,
+                          );
+                          if (!ctx.mounted) return;
+                          if (ok && appState.isAuthenticated) {
+                            Navigator.of(ctx).pop(true);
+                          } else {
+                            setModalState(() {
+                              busy = false;
+                              dialogError = appState.errorMessage ??
+                                  'Unable to set password.';
+                            });
+                          }
+                        },
+                  child: busy
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Text('Set Password & Login'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+
+    pwdCtrl.dispose();
+    confirmCtrl.dispose();
+
+    if (claimed == true && mounted) {
+      final state = context.read<AppState>();
+      if (state.isAuthenticated) {
+        _navigateToDashboard(state.currentRole ?? _role);
+      }
+    }
   }
 
   @override

@@ -127,7 +127,7 @@ class _UnavailableParcelRepository extends ParcelRepository {
     required String password,
     required UserRole role,
   }) async =>
-      throw ApiException('Backend unavailable', 503);
+      throw const ApiException('Backend unavailable', 503);
 }
 
 void main() {
@@ -143,6 +143,7 @@ void main() {
       apiClient: apiClient,
       repository: repository,
       authService: _RejectedSupabaseAuthService(),
+      allowOfflineDemoFallback: true,
     );
 
     final ok = await state.login(
@@ -163,7 +164,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    final state = AppState();
+    final state = AppState(allowOfflineDemoFallback: true);
     await tester.pumpWidget(
       ChangeNotifierProvider<AppState>.value(
         value: state,
@@ -203,7 +204,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    final state = AppState();
+    final state = AppState(allowOfflineDemoFallback: true);
     await state.login(
       role: UserRole.manager,
       loginId: 'M01_karthik',
@@ -231,7 +232,7 @@ void main() {
   test(
       'Admin -> Manager parcel pricing -> Collector QR verification & guard workflow',
       () async {
-    final state = AppState();
+    final state = AppState(allowOfflineDemoFallback: true);
 
     // Admin creates branch, manager, collector, and adjusts pricing
     final br = state.addBranch(name: 'Salem Hub Office', code: 'SVK_SLM');
@@ -344,7 +345,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    final state = AppState();
+    final state = AppState(allowOfflineDemoFallback: true);
     // M02_prakash (u3) shares branch b2 with M01_karthik (u2) but has no shops assigned.
     final ok = await state.login(
       role: UserRole.manager,
@@ -380,7 +381,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    final state = AppState();
+    final state = AppState(allowOfflineDemoFallback: true);
     final ok = await state.login(
       role: UserRole.manager,
       loginId: 'M01_karthik',
@@ -505,7 +506,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    final state = AppState();
+    final state = AppState(allowOfflineDemoFallback: true);
     await state.login(
       role: UserRole.admin,
       loginId: 'admin@peramman.com',

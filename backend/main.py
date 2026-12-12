@@ -143,11 +143,34 @@ ws_hub = TrackingConnectionManager()
 
 
 def seed_initial_data(db: Session) -> None:
-    if db.query(Branch).first():
-        return
-
     initial_pw = os.getenv("SEED_INITIAL_PASSWORD", "").strip()
     initial_hash = hash_password(initial_pw) if len(initial_pw) >= 8 else None
+
+    if db.query(Branch).first():
+        if initial_hash:
+            seed_users = (
+                db.query(User)
+                .filter(User.uid.in_(["seed_admin_1", "seed_mgr_1", "seed_col_1"]))
+                .all()
+            )
+            changed = False
+            for su in seed_users:
+                if not su.password_hash:
+                    su.password_hash = initial_hash
+                    changed = True
+                if not su.supabase_auth_id and "@" in (su.email or ""):
+                    synced_id = sync_supabase_auth_user(
+                        email=su.email,
+                        password=initial_pw,
+                        role=su.role,
+                        name=su.name,
+                    )
+                    if synced_id:
+                        su.supabase_auth_id = synced_id
+                        changed = True
+            if changed:
+                db.commit()
+        return
 
     b1 = Branch(
         name="PER OFFICE",
@@ -762,7 +785,7 @@ def login(body: LoginBody, db: Session = Depends(get_db)):
     if not user.password_hash and not (user.role == "admin" and env_admin_pass):
         raise HTTPException(
             status_code=403,
-            detail="First-time password setup required. Claim a password via POST /api/v1/auth/claim-password.",
+            detail="First-time password setup required. Please set your password to continue.",
         )
 
     if not _verify_for(user):

@@ -5,6 +5,7 @@ class ApiEndpoints {
   ApiEndpoints._();
 
   static const String login = '/api/v1/auth/login';
+  static const String claimPassword = '/api/v1/auth/claim-password';
   static const String resolveLogin = '/api/v1/auth/resolve-login';
   static const String changePassword = '/api/v1/auth/change-password';
   static const String forgotPassword = '/api/v1/auth/forgot-password';
@@ -68,6 +69,26 @@ class ParcelRepository {
     required UserRole role,
   }) async {
     final res = await apiClient.post(ApiEndpoints.login, {
+      'loginId': loginId,
+      'password': password,
+      'role': role.name,
+    });
+    final token = res['token'] as String?;
+    if (token != null) {
+      apiClient.setToken(token);
+    }
+    return AuthSessionResult(
+      user: AppUser.fromJson(res['user'] as Map<String, dynamic>),
+      token: token,
+    );
+  }
+
+  Future<AuthSessionResult> claimFirstTimePassword({
+    required String loginId,
+    required String password,
+    required UserRole role,
+  }) async {
+    final res = await apiClient.post(ApiEndpoints.claimPassword, {
       'loginId': loginId,
       'password': password,
       'role': role.name,

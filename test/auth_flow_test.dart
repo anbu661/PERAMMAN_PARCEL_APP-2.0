@@ -17,14 +17,10 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _FakeSupabaseAuthService extends SupabaseAuthService {
-  _FakeSupabaseAuthService({
-    this.active = true,
-    this.validSession = false,
-    this.token,
-  });
+  _FakeSupabaseAuthService({this.active = true});
 
   bool active;
-  bool validSession;
+  bool validSession = false;
   String? token;
   SupabaseAuthResult nextSignInResult =
       const SupabaseAuthResult(errorMessage: 'Invalid login credentials');
@@ -72,6 +68,8 @@ class _FakeParcelRepository extends ParcelRepository {
 
   Future<AuthSessionResult> Function(String loginId, String password, UserRole role)?
       onLogin;
+  Future<AuthSessionResult> Function(String loginId, String password, UserRole role)?
+      onClaim;
   Future<String?> Function(String loginId, UserRole role)? onResolveEmail;
   Future<AppUser?> Function()? onFetchProfile;
 
@@ -85,6 +83,18 @@ class _FakeParcelRepository extends ParcelRepository {
       return onLogin!(loginId, password, role);
     }
     throw const ApiException('Invalid credentials for selected role.', 401);
+  }
+
+  @override
+  Future<AuthSessionResult> claimFirstTimePassword({
+    required String loginId,
+    required String password,
+    required UserRole role,
+  }) async {
+    if (onClaim != null) {
+      return onClaim!(loginId, password, role);
+    }
+    throw const ApiException('Claim failed', 400);
   }
 
   @override
@@ -163,15 +173,15 @@ void main() {
   test('Valid login via FastAPI fallback authenticates even when Supabase fails',
       () async {
     final supa = _FakeSupabaseAuthService(active: true);
-    final repo = _FakeParcelRepository()
-      ..onLogin = (loginId, password, role) async {
-        const tok = 'hmac_payload.hmac_sig';
-        repo.setToken(tok);
-        return AuthSessionResult(
-          user: _userForRole(role),
-          token: tok,
-        );
-      };
+    final repo = _FakeParcelRepository();
+    repo.onLogin = (loginId, password, role) async {
+      const tok = 'hmac_payload.hmac_sig';
+      repo.setToken(tok);
+      return AuthSessionResult(
+        user: _userForRole(role),
+        token: tok,
+      );
+    };
 
     final state = AppState(
       apiClient: repo.apiClient,
@@ -260,19 +270,66 @@ void main() {
     supa.dispose();
   });
 
+  test('First-time password setup triggers claim flow and authenticates',
+      () async {
+    final supa = _FakeSupabaseAuthService(active: false);
+    final repo = _FakeParcelRepository();
+    repo.onLogin = (_, __, ___) async => throw const ApiException(
+          'First-time password setup required. Claim a password via POST /api/v1/auth/claim-password.',
+          403,
+        );
+    repo.onClaim = (loginId, password, role) async {
+      const tok = 'claimed_payload.sig';
+      repo.setToken(tok);
+      return AuthSessionResult(
+        user: _userForRole(role),
+        token: tok,
+      );
+    };
+
+    final state = AppState(
+      apiClient: repo.apiClient,
+      repository: repo,
+      authService: supa,
+    );
+
+    final ok = await state.login(
+      role: UserRole.admin,
+      loginId: 'admin@peramman.com',
+      password: 'Peramman@123',
+    );
+    expect(ok, isFalse);
+    expect(state.requiresPasswordSetup, isTrue);
+
+    final claimed = await state.claimFirstTimePassword(
+      role: UserRole.admin,
+      loginId: 'admin@peramman.com',
+      password: 'Peramman@123',
+    );
+    expect(claimed, isTrue);
+    expect(state.isAuthenticated, isTrue);
+    expect(state.requiresPasswordSetup, isFalse);
+    supa.dispose();
+  });
+
   testWidgets(
       'Login navigates to role dashboard without bouncing back to LoginScreen',
       (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
     for (final role in UserRole.values) {
       final supa = _FakeSupabaseAuthService(active: true);
-      final repo = _FakeParcelRepository()
-        ..onLogin = (loginId, password, reqRole) async {
-          repo.setToken('hmac_payload.hmac_sig');
-          return AuthSessionResult(
-            user: _userForRole(reqRole),
-            token: 'hmac_payload.hmac_sig',
-          );
-        };
+      final repo = _FakeParcelRepository();
+      repo.onLogin = (loginId, password, reqRole) async {
+        repo.setToken('hmac_payload.hmac_sig');
+        return AuthSessionResult(
+          user: _userForRole(reqRole),
+          token: 'hmac_payload.hmac_sig',
+        );
+      };
 
       final state = AppState(
         apiClient: repo.apiClient,
@@ -282,13 +339,15 @@ void main() {
 
       await tester.pumpWidget(
         ChangeNotifierProvider<AppState>.value(
+          key: ValueKey('provider_$role'),
           value: state,
-          child: const PerammanParcelApp(),
+          child: PerammanParcelApp(key: ValueKey('app_$role')),
         ),
       );
       await tester.pumpAndSettle();
 
       // Tap Get Started on SplashScreen -> LoginScreen
+      await tester.ensureVisible(find.text('Get Started'));
       await tester.tap(find.text('Get Started'));
       await tester.pumpAndSettle();
       expect(find.byType(LoginScreen), findsOneWidget);
@@ -298,6 +357,7 @@ void main() {
         await tester.pumpAndSettle();
       }
 
+      await tester.ensureVisible(find.text('Login as ${role.label}'));
       await tester.tap(find.text('Login as ${role.label}'));
       await tester.pumpAndSettle();
 
@@ -314,12 +374,18 @@ void main() {
       await state.logout();
       await tester.pumpAndSettle();
       expect(find.byType(LoginScreen), findsOneWidget);
+      state.dispose();
       supa.dispose();
     }
   });
 
   testWidgets('Authenticated session on restart opens directly on role dashboard',
       (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
     SharedPreferences.setMockInitialValues({
       'pps_remember_me': true,
       'pps_token': 'valid.hmac.token',
@@ -334,6 +400,8 @@ void main() {
       repository: repo,
       authService: supa,
     );
+    addTearDown(state.dispose);
+    addTearDown(supa.dispose);
     await state.restoreSession();
     expect(state.isAuthenticated, isTrue);
 
@@ -354,6 +422,5 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(AdminDashboardScreen), findsNothing);
     expect(find.byType(CollectorDashboardScreen), findsOneWidget);
-    supa.dispose();
   });
 }
