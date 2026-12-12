@@ -1,6 +1,7 @@
 import html
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -16,13 +17,14 @@ if _BACKEND_DIR not in sys.path:
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from sqlalchemy import desc, or_
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import desc, func, or_, text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from database import Base, SessionLocal, engine, get_db
+from database import SessionLocal, get_db
 from models import (
     Branch,
     Hub,
@@ -53,10 +55,18 @@ from security import (
     require_roles,
     resolve_user_from_token,
     sign_session_token,
+    sync_supabase_auth_user,
     verify_password,
 )
 
+load_dotenv(os.path.join(_BACKEND_DIR, ".env"))
 load_dotenv()
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger("peramman_api")
 
 
 # ==================== REAL-TIME WEBSOCKET HUB ====================
@@ -164,6 +174,16 @@ def seed_initial_data(db: Session) -> None:
 
     admin = User(
         uid="seed_admin_1",
+        supabase_auth_id=(
+            sync_supabase_auth_user(
+                email="admin@peramman.com",
+                password=initial_pw,
+                role="admin",
+                name="Peramman Admin",
+            )
+            if len(initial_pw) >= 8
+            else None
+        ),
         login_id="admin@peramman.com",
         email="admin@peramman.com",
         name="Peramman Admin",
@@ -175,6 +195,16 @@ def seed_initial_data(db: Session) -> None:
     )
     mgr = User(
         uid="seed_mgr_1",
+        supabase_auth_id=(
+            sync_supabase_auth_user(
+                email="karthik@peramman.com",
+                password=initial_pw,
+                role="manager",
+                name="Karthik R.",
+            )
+            if len(initial_pw) >= 8
+            else None
+        ),
         login_id="M01_karthik",
         email="karthik@peramman.com",
         name="Karthik R.",
@@ -189,6 +219,16 @@ def seed_initial_data(db: Session) -> None:
 
     col = User(
         uid="seed_col_1",
+        supabase_auth_id=(
+            sync_supabase_auth_user(
+                email="aravind@peramman.com",
+                password=initial_pw,
+                role="collector",
+                name="Aravind S.",
+            )
+            if len(initial_pw) >= 8
+            else None
+        ),
         login_id="COL-M01-04",
         email="aravind@peramman.com",
         name="Aravind S.",
@@ -315,7 +355,6 @@ def seed_initial_data(db: Session) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
         seed_initial_data(db)
@@ -325,6 +364,13 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Peramman Parcel Service API", version="1.0.0", lifespan=lifespan)
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    # Log exception class and path only; never log raw request bodies or secrets.
+    logger.error("Unhandled %s on %s %s", type(exc).__name__, request.method, request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "Internal server error."})
 
 # Allowlisted CORS (never wildcard '*' on authenticated routes)
 _extra_origins = [
@@ -572,6 +618,11 @@ class LoginBody(BaseModel):
     role: str
 
 
+class ResolveLoginBody(BaseModel):
+    loginId: str
+    role: str
+
+
 class ClaimPasswordBody(BaseModel):
     loginId: str
     password: str
@@ -619,13 +670,41 @@ class ScanParcelBody(BaseModel):
 
 
 @app.get("/api/v1/health")
-def health():
+def health(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+    except SQLAlchemyError:
+        raise HTTPException(status_code=503, detail="Database connection unavailable.")
+    supabase_url = os.getenv("SUPABASE_URL", "").strip()
     return {
         "status": "ok",
         "api": "v1",
-        "database": "postgresql",
+        "database": "supabase-postgresql" if supabase_url else "postgresql",
+        "supabaseAuth": bool(supabase_url),
         "qrTracking": "enabled",
     }
+
+
+@app.post("/api/v1/auth/resolve-login")
+def resolve_login_email(body: ResolveLoginBody, db: Session = Depends(get_db)):
+    normalized = body.loginId.strip()
+    role = body.role.strip().lower()
+    user = (
+        db.query(User)
+        .filter(
+            or_(
+                func.lower(User.login_id) == normalized.lower(),
+                func.lower(User.email) == normalized.lower(),
+            ),
+            User.role == role,
+        )
+        .first()
+    )
+    if not user:
+        raise HTTPException(status_code=404, detail="Invalid credentials for selected role.")
+    if user.status != "Active":
+        raise HTTPException(status_code=403, detail="Account is deactivated. Contact Admin.")
+    return {"email": user.email}
 
 
 # ==================== AUTH & PROFILE ====================
@@ -705,6 +784,13 @@ def claim_password(body: ClaimPasswordBody, db: Session = Depends(get_db)):
         raise HTTPException(status_code=409, detail="Password already configured. Please sign in normally.")
 
     user.password_hash = hash_password(body.password)
+    user.supabase_auth_id = sync_supabase_auth_user(
+        email=user.email,
+        password=body.password,
+        role=user.role,
+        name=user.name,
+        existing_auth_id=user.supabase_auth_id,
+    )
     user.last_login_at = utcnow()
     db.commit()
 
@@ -755,6 +841,13 @@ def change_password(
         if not body.currentPassword or not verify_password(body.currentPassword, me.password_hash):
             raise HTTPException(status_code=400, detail="Current password is incorrect.")
     me.password_hash = hash_password(body.newPassword)
+    me.supabase_auth_id = sync_supabase_auth_user(
+        email=me.email,
+        password=body.newPassword,
+        role=me.role,
+        name=me.name,
+        existing_auth_id=me.supabase_auth_id,
+    )
     db.commit()
     return {"message": "Password updated successfully."}
 
@@ -816,6 +909,13 @@ def reset_password(body: ResetPasswordBody, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="Invalid 6-digit verification code.")
 
     user.password_hash = hash_password(body.newPassword)
+    user.supabase_auth_id = sync_supabase_auth_user(
+        email=user.email,
+        password=body.newPassword,
+        role=user.role,
+        name=user.name,
+        existing_auth_id=user.supabase_auth_id,
+    )
     latest.used = True
     db.commit()
     return {"message": "Password reset successfully."}
@@ -876,6 +976,67 @@ def update_branch_status(
     return {"branch": serialize_branch(b)}
 
 
+@app.put("/api/v1/branches/{branch_id}")
+def update_branch(
+    branch_id: int,
+    payload: dict[str, Any],
+    _admin: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    b = db.query(Branch).filter(Branch.id == branch_id).first()
+    if not b:
+        raise HTTPException(status_code=404, detail="Branch not found.")
+    if payload.get("name"):
+        b.name = str(payload["name"]).strip()
+    if payload.get("code"):
+        b.code = str(payload["code"]).strip().upper()
+    if payload.get("status"):
+        b.status = "Inactive" if payload["status"] == "Inactive" else "Active"
+    if payload.get("phone") or payload.get("mobile"):
+        b.mobile = str(payload.get("phone") or payload.get("mobile")).strip()
+    if payload.get("email"):
+        b.email = str(payload["email"]).strip()
+    if payload.get("address") is not None:
+        b.address = str(payload["address"]).strip()
+    if payload.get("city") is not None:
+        b.city = str(payload["city"]).strip()
+    if payload.get("pincode") is not None:
+        b.pincode = str(payload["pincode"]).strip()
+    try:
+        db.commit()
+        db.refresh(b)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Branch code already exists.")
+    return {"branch": serialize_branch(b)}
+
+
+@app.delete("/api/v1/branches/{branch_id}")
+def delete_branch(
+    branch_id: int,
+    _admin: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    b = db.query(Branch).filter(Branch.id == branch_id).first()
+    if not b:
+        raise HTTPException(status_code=404, detail="Branch not found.")
+    user_count = db.query(User).filter(User.branch_id == branch_id).count()
+    shop_count = db.query(Shop).filter(Shop.branch_id == branch_id).count()
+    active_parcels = (
+        db.query(Parcel)
+        .filter(Parcel.branch_id == branch_id, ~Parcel.status.ilike("%deliver%"))
+        .count()
+    )
+    if user_count or shop_count or active_parcels:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete branch with associated Managers, Collectors, Shops, or active Parcels.",
+        )
+    db.delete(b)
+    db.commit()
+    return {"deleted": True}
+
+
 @app.post("/api/v1/branches/{branch_id}/assign-shops")
 def assign_shops_to_branch(
     branch_id: int,
@@ -883,6 +1044,9 @@ def assign_shops_to_branch(
     _admin: User = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
+    branch = db.query(Branch).filter(Branch.id == branch_id).first()
+    if not branch:
+        raise HTTPException(status_code=404, detail="Branch not found.")
     shop_ids = payload.get("shopIds") or []
     clean_ids = [int(i) for i in shop_ids if str(i).isdigit()]
     mgr = db.query(User).filter(User.role == "manager", User.branch_id == branch_id).first()
@@ -944,6 +1108,12 @@ def create_user(
     mgr_id = payload.get("parentManagerId") or payload.get("managerId")
     u = User(
         uid=f"local_{login_id}_{secrets.token_hex(4)}",
+        supabase_auth_id=sync_supabase_auth_user(
+            email=email,
+            password=password,
+            role=role,
+            name=name,
+        ),
         login_id=login_id,
         email=email,
         name=name,
@@ -1036,7 +1206,12 @@ def list_shops(me: User = Depends(get_current_user), db: Session = Depends(get_d
     branch_map = {b.id: b for b in db.query(Branch).all()}
     user_map = {u.id: u for u in db.query(User).all()}
     if me.role == "manager":
-        scoped = [s for s in all_shops if s.manager_id == me.id or (me.branch_id and s.branch_id == me.branch_id)]
+        scoped = [
+            s
+            for s in all_shops
+            if s.manager_id == me.id
+            or (s.manager_id is None and me.branch_id is not None and s.branch_id == me.branch_id)
+        ]
     elif me.role == "collector":
         scoped = [s for s in all_shops if me.branch_id and s.branch_id == me.branch_id]
     else:
@@ -1068,8 +1243,12 @@ def create_shop(
         manager_id=int(payload["managerId"]) if payload.get("managerId") else None,
     )
     db.add(s)
-    db.commit()
-    db.refresh(s)
+    try:
+        db.commit()
+        db.refresh(s)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Shop code already exists.")
     branch_map = {b.id: b for b in db.query(Branch).all()}
     user_map = {u.id: u for u in db.query(User).all()}
     return {"shop": serialize_shop(s, branch_map, user_map)}
@@ -1299,7 +1478,13 @@ async def create_parcel(
             detail=f"Parcel weight exceeds Admin limit of {pricing.max_weight_kg} kg.",
         )
 
-    cat = payload.get("category") if payload.get("category") in ("Small", "Large") else "Medium"
+    raw_cat = str(payload.get("category") or "").strip().lower()
+    if "small" in raw_cat:
+        cat = "Small"
+    elif "large" in raw_cat:
+        cat = "Large"
+    else:
+        cat = "Medium"
     rate = pricing.small_rate if cat == "Small" else (pricing.large_rate if cat == "Large" else pricing.medium_rate)
     base_charge = max(pricing.min_charge, int(round(wt * rate)))
     entry_type = "Shop Collection" if "shop" in str(payload.get("entryType") or "").lower() else "Office Entry"
@@ -1310,56 +1495,84 @@ async def create_parcel(
     branch = db.query(Branch).filter(Branch.id == branch_id).first() if branch_id else db.query(Branch).first()
     if branch and not branch_id:
         branch_id = branch.id
-    prefix = branch.code if branch else "SVK_MPT"
-    seq = str(100106 + secrets.randbelow(899000))[-6:]
-    tracking_id = f"#{prefix}_{seq}"
-    parcel_code = f"PRC-{1000 + secrets.randbelow(9000)}"
-    qr_token = generate_qr_token()
-    tracking_url = build_tracking_url(qr_token, get_request_origin(request))
-    l_cm, w_cm, h_cm = parse_dimensions(payload.get("dimensionsCm"))
+    shop_id = int(payload["shopId"]) if payload.get("shopId") else None
+    if shop_id is not None:
+        shop = db.query(Shop).filter(Shop.id == shop_id).first()
+        if not shop:
+            raise HTTPException(status_code=404, detail="Selected shop not found.")
+        if (
+            me.role == "manager"
+            and shop.manager_id != me.id
+            and not (shop.manager_id is None and me.branch_id is not None and shop.branch_id == me.branch_id)
+        ):
+            raise HTTPException(status_code=403, detail="Selected shop is not assigned to you.")
     collector_id = int(payload["collectorId"]) if payload.get("collectorId") else None
+    if collector_id is not None:
+        collector = db.query(User).filter(User.id == collector_id, User.role == "collector").first()
+        if not collector:
+            raise HTTPException(status_code=400, detail="Assigned collector not found.")
 
-    parcel = Parcel(
-        tracking_id=tracking_id,
-        parcel_code=parcel_code,
-        entry_type=entry_type,
-        branch_id=branch_id,
-        shop_id=int(payload["shopId"]) if payload.get("shopId") else None,
-        shop_name=str(payload.get("sourceName") or payload.get("shopName") or sender_name).strip(),
-        sender_name=sender_name,
-        sender_mobile=str(payload.get("senderMobile") or "").strip(),
-        sender_address=str(payload.get("senderAddress") or "").strip(),
-        receiver_name=receiver_name,
-        receiver_mobile=receiver_mobile,
-        destination_type=(
-            "Within Chennai"
-            if str(payload.get("destinationType") or "").lower() == "chennai"
-            else "Outside Chennai (Select Hub)"
-        ),
-        hub_id=int(payload["hubId"]) if payload.get("hubId") else None,
-        destination_name=str(payload.get("destinationName") or "Madurai Point Hub").strip(),
-        destination_address=str(payload.get("destinationAddress") or "").strip(),
-        product_type=str(payload.get("productType") or "Crackers Box").strip(),
-        description=str(payload.get("description") or "Standard Parcel").strip(),
-        category=cat,
-        quantity=max(1, int(payload.get("quantity") or 1)),
-        weight_kg=round(wt, 2),
-        length_cm=l_cm,
-        width_cm=w_cm,
-        height_cm=h_cm,
-        rate_per_kg=rate,
-        base_charge=base_charge,
-        additional_charge=add_charge,
-        total_charge=total_charge,
-        status="Assigned" if collector_id else "Order Placed",
-        manager_id=me.id,
-        collector_id=collector_id,
-        qr_ready=True,
-        qr_token=qr_token,
-        tracking_url=tracking_url,
-    )
-    db.add(parcel)
-    db.flush()
+    prefix = branch.code if branch else "SVK_SPT"
+    l_cm, w_cm, h_cm = parse_dimensions(payload.get("dimensionsCm"))
+    origin = get_request_origin(request)
+
+    parcel = None
+    tracking_id = ""
+    tracking_url = ""
+    for _ in range(5):
+        seq = str(100106 + secrets.randbelow(899000))[-6:]
+        tracking_id = f"#{prefix}_{seq}"
+        parcel_code = f"PRC-{1000 + secrets.randbelow(9000)}"
+        qr_token = generate_qr_token()
+        tracking_url = build_tracking_url(qr_token, origin)
+        candidate = Parcel(
+            tracking_id=tracking_id,
+            parcel_code=parcel_code,
+            entry_type=entry_type,
+            branch_id=branch_id,
+            shop_id=shop_id,
+            shop_name=str(payload.get("sourceName") or payload.get("shopName") or sender_name).strip(),
+            sender_name=sender_name,
+            sender_mobile=str(payload.get("senderMobile") or "").strip(),
+            sender_address=str(payload.get("senderAddress") or "").strip(),
+            receiver_name=receiver_name,
+            receiver_mobile=receiver_mobile,
+            destination_type=(
+                "Within Chennai"
+                if str(payload.get("destinationType") or "").lower() == "chennai"
+                else "Outside Chennai (Select Hub)"
+            ),
+            hub_id=int(payload["hubId"]) if payload.get("hubId") else None,
+            destination_name=str(payload.get("destinationName") or "Madurai Point Hub").strip(),
+            destination_address=str(payload.get("destinationAddress") or "").strip(),
+            product_type=str(payload.get("productType") or "Crackers Box").strip(),
+            description=str(payload.get("description") or "Standard Parcel").strip(),
+            category=cat,
+            quantity=max(1, int(payload.get("quantity") or 1)),
+            weight_kg=round(wt, 2),
+            length_cm=l_cm,
+            width_cm=w_cm,
+            height_cm=h_cm,
+            rate_per_kg=rate,
+            base_charge=base_charge,
+            additional_charge=add_charge,
+            total_charge=total_charge,
+            status="Assigned" if collector_id else "Order Placed",
+            manager_id=me.id,
+            collector_id=collector_id,
+            qr_ready=True,
+            qr_token=qr_token,
+            tracking_url=tracking_url,
+        )
+        db.add(candidate)
+        try:
+            db.flush()
+            parcel = candidate
+            break
+        except IntegrityError:
+            db.rollback()
+    if parcel is None:
+        raise HTTPException(status_code=503, detail="Unable to allocate unique parcel tracking ID.")
 
     ev = ParcelEvent(
         parcel_id=parcel.id,
@@ -1438,10 +1651,10 @@ def verify_qr(
     parcel: Parcel | None = None
     if parsed.qr_token:
         parcel = db.query(Parcel).filter(Parcel.qr_token == parsed.qr_token).first()
-    elif parsed.parcel_code:
-        parcel = db.query(Parcel).filter(Parcel.parcel_code == parsed.parcel_code).first()
-    elif parsed.tracking_id:
-        parcel = db.query(Parcel).filter(Parcel.tracking_id == parsed.tracking_id).first()
+    if not parcel and parsed.parcel_code:
+        parcel = db.query(Parcel).filter(func.upper(Parcel.parcel_code) == parsed.parcel_code.upper()).first()
+    if not parcel and parsed.tracking_id:
+        parcel = db.query(Parcel).filter(func.upper(Parcel.tracking_id) == parsed.tracking_id.upper()).first()
 
     if not parcel:
         raise HTTPException(status_code=404, detail=f'Invalid QR / Tracking ID "{raw}" — parcel not found.')
@@ -1672,23 +1885,31 @@ def clear_notifications(me: User = Depends(get_current_user), db: Session = Depe
 async def tracking_websocket(websocket: WebSocket):
     token = (websocket.query_params.get("token") or "").strip()
     track_token = (websocket.query_params.get("trackToken") or "").strip()
+    user: User | None = None
+    verified_track_token: str | None = None
+
+    # Release the DB session immediately after handshake auth instead of holding a pool connection while idle.
     db = SessionLocal()
-    meta: dict[str, Any] | None = None
     try:
         if token:
             user = resolve_user_from_token(token, db)
-            if not user:
-                await websocket.close(code=4401)
-                return
-            meta = await ws_hub.connect(websocket, user=user)
+            if user is not None:
+                db.expunge(user)
         elif track_token and QR_TOKEN_RE.match(track_token):
             exists = db.query(Parcel.id).filter(Parcel.qr_token == track_token).first()
-            if not exists:
-                await websocket.close(code=4404)
-                return
-            meta = await ws_hub.connect(websocket, track_token=track_token)
+            if exists:
+                verified_track_token = track_token
+    finally:
+        db.close()
+
+    meta: dict[str, Any] | None = None
+    try:
+        if user is not None:
+            meta = await ws_hub.connect(websocket, user=user)
+        elif verified_track_token is not None:
+            meta = await ws_hub.connect(websocket, track_token=verified_track_token)
         else:
-            await websocket.close(code=4401)
+            await websocket.close(code=4401 if not track_token else 4404)
             return
 
         while True:
@@ -1698,7 +1919,20 @@ async def tracking_websocket(websocket: WebSocket):
     finally:
         if meta:
             ws_hub.disconnect(meta)
-        db.close()
+
+
+_FLUTTER_WEB_DIR = os.path.abspath(os.path.join(_BACKEND_DIR, "..", "build", "web"))
+if os.path.isfile(os.path.join(_FLUTTER_WEB_DIR, "index.html")):
+    app.mount("/", StaticFiles(directory=_FLUTTER_WEB_DIR, html=True), name="flutter_web")
+else:
+
+    @app.get("/")
+    def service_root():
+        return {
+            "service": "Peramman Parcel Service API",
+            "status": "ok",
+            "health": "/api/v1/health",
+        }
 
 
 if __name__ == "__main__":

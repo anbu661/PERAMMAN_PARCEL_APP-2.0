@@ -1,3 +1,15 @@
+# Environment & local secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+supabase.env.json
+backend/.env
+backend/.env.*
+!backend/.env.example
+backend/.venv/
+*.dump
+backups/
+
 # Miscellaneous
 *.class
 *.log
@@ -45,6 +57,7 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+/android/build/
 
 # Widget Preview related
 .widget_preview/

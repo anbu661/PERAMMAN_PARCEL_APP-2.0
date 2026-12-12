@@ -30,6 +30,7 @@ class User(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     uid = Column(Text, nullable=False, unique=True)
+    supabase_auth_id = Column(Text, nullable=True, unique=True, index=True)
     login_id = Column(Text, nullable=False, unique=True, index=True)
     email = Column(Text, nullable=False, index=True)
     name = Column(Text, nullable=False)
@@ -37,7 +38,7 @@ class User(Base):
     role = Column(Text, nullable=False)  # admin | manager | collector
     password_hash = Column(Text, nullable=True)
     branch_id = Column(Integer, ForeignKey("branches.id", ondelete="SET NULL"), nullable=True)
-    manager_id = Column(Integer, nullable=True)
+    manager_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     status = Column(Text, nullable=False, default="Active")
     assigned_hq = Column(Text, nullable=True, default="Sivakasi Main Hub")
     last_login_at = Column(DateTime(timezone=True), default=utcnow, nullable=True)

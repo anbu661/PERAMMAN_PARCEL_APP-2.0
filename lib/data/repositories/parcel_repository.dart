@@ -5,6 +5,7 @@ class ApiEndpoints {
   ApiEndpoints._();
 
   static const String login = '/api/v1/auth/login';
+  static const String resolveLogin = '/api/v1/auth/resolve-login';
   static const String changePassword = '/api/v1/auth/change-password';
   static const String resetPassword = '/api/v1/auth/reset-password';
   static const String profile = '/api/v1/profile';
@@ -78,6 +79,18 @@ class ParcelRepository {
       user: AppUser.fromJson(res['user'] as Map<String, dynamic>),
       token: token,
     );
+  }
+
+  Future<String?> resolveLoginEmail({
+    required String loginId,
+    required UserRole role,
+  }) async {
+    final res = await apiClient.post(ApiEndpoints.resolveLogin, {
+      'loginId': loginId,
+      'role': role.name,
+    });
+    final email = res['email']?.toString().trim();
+    return (email != null && email.isNotEmpty) ? email : null;
   }
 
   Future<AppUser?> fetchProfile() async {

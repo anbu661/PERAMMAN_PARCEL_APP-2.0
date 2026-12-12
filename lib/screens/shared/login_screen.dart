@@ -36,7 +36,7 @@ class _LoginScreenState extends State<LoginScreen> {
     super.initState();
     _role = widget.initialRole;
     _loginCtrl = TextEditingController(text: _defaultIds[_role]);
-    _pwdCtrl = TextEditingController(text: '••••••••');
+    _pwdCtrl = TextEditingController(text: 'Peramman@123');
   }
 
   @override

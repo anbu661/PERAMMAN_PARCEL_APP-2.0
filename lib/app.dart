@@ -23,12 +23,52 @@ import 'screens/shared/rules_regulations_screen.dart';
 import 'screens/shared/splash_screen.dart';
 import 'state/app_state.dart';
 
-class PerammanParcelApp extends StatelessWidget {
+class PerammanParcelApp extends StatefulWidget {
   const PerammanParcelApp({super.key});
+
+  @override
+  State<PerammanParcelApp> createState() => _PerammanParcelAppState();
+}
+
+class _PerammanParcelAppState extends State<PerammanParcelApp> {
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
+  AppState? _listenedState;
+  bool _wasAuthenticated = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final state = context.read<AppState>();
+    if (_listenedState != state) {
+      _listenedState?.removeListener(_onAuthChanged);
+      _listenedState = state;
+      _wasAuthenticated = state.isAuthenticated;
+      state.addListener(_onAuthChanged);
+    }
+  }
+
+  void _onAuthChanged() {
+    final isAuth = _listenedState?.isAuthenticated ?? false;
+    // Redirect any mounted protected screens to Login immediately when session ends.
+    if (_wasAuthenticated && !isAuth) {
+      _navigatorKey.currentState?.pushNamedAndRemoveUntil(
+        AppRoutes.login,
+        (_) => false,
+      );
+    }
+    _wasAuthenticated = isAuth;
+  }
+
+  @override
+  void dispose() {
+    _listenedState?.removeListener(_onAuthChanged);
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: _navigatorKey,
       title: 'Peramman Parcel Service',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.light(),

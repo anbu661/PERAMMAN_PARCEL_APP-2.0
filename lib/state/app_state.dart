@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -5,6 +6,7 @@ import '../data/models/models.dart';
 import '../data/repositories/parcel_repository.dart';
 import '../data/seed/initial_seed_data.dart';
 import '../data/services/api_client.dart';
+import '../data/services/supabase_auth_service.dart';
 
 class QrVerifyResult {
   final bool verified;
@@ -19,14 +21,21 @@ class QrVerifyResult {
 }
 
 class AppState extends ChangeNotifier {
-  AppState({ApiClient? apiClient, ParcelRepository? repository})
-      : apiClient = apiClient ?? ApiClient(),
-        repository = repository ?? ParcelRepository(apiClient ?? ApiClient()) {
+  AppState({
+    ApiClient? apiClient,
+    ParcelRepository? repository,
+    SupabaseAuthService? authService,
+  })  : apiClient = apiClient ?? ApiClient(),
+        repository = repository ?? ParcelRepository(apiClient ?? ApiClient()),
+        authService = authService ?? SupabaseAuthService() {
     _loadInitialData();
+    _authSub = this.authService.onAuthStateChange.listen(_handleSupabaseAuth);
   }
 
   final ApiClient apiClient;
   final ParcelRepository repository;
+  final SupabaseAuthService authService;
+  StreamSubscription<SupabaseSessionEvent>? _authSub;
   final Map<String, String> _serverIds = {};
   Future<void> _mutationQueue = Future<void>.value();
 
@@ -55,7 +64,10 @@ class AppState extends ChangeNotifier {
 
   AppUser? get currentUser => _currentUser;
   UserRole? get currentRole => _currentUser?.role;
-  bool get isAuthenticated => _currentUser != null;
+  bool get isSupabaseEnabled => authService.isActive;
+  bool get isAuthenticated =>
+      _currentUser != null &&
+      (!authService.isActive || authService.hasValidSession);
   bool get isLoading => _isLoading;
   String? get errorMessage => _errorMessage;
   bool get backendConnected => _backendConnected;
@@ -281,8 +293,51 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  void _handleSupabaseAuth(SupabaseSessionEvent event) {
+    if (event.type == SupabaseSessionEventType.signedOut) {
+      final hadSession = _currentUser != null || repository.token != null;
+      _currentUser = null;
+      _backendConnected = false;
+      repository.setToken(null);
+      if (hadSession) notifyListeners();
+      return;
+    }
+    if (event.accessToken != null && event.accessToken!.isNotEmpty) {
+      repository.setToken(event.accessToken);
+    }
+  }
+
+  @override
+  void dispose() {
+    _authSub?.cancel();
+    super.dispose();
+  }
+
   Future<void> restoreSession() async {
     final prefs = await SharedPreferences.getInstance();
+
+    if (authService.isActive) {
+      final supaToken = authService.currentAccessToken;
+      if (supaToken == null || !authService.hasValidSession) {
+        repository.setToken(null);
+        return;
+      }
+      repository.setToken(supaToken);
+      try {
+        final profileUser = await repository.fetchProfile();
+        if (profileUser != null && profileUser.isActive) {
+          _currentUser = profileUser;
+          _backendConnected = true;
+          await syncFromBackend();
+          notifyListeners();
+          return;
+        }
+      } catch (_) {}
+      await authService.signOut();
+      repository.setToken(null);
+      return;
+    }
+
     final savedLogin = prefs.getString('pps_login_id');
     final savedRole = prefs.getString('pps_role');
     final savedToken = prefs.getString('pps_token');
@@ -316,6 +371,109 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  Future<String?> _resolveEmailForLogin(String trimmed, UserRole role) async {
+    if (trimmed.contains('@')) return trimmed;
+    try {
+      final resolved = await repository.resolveLoginEmail(
+        loginId: trimmed,
+        role: role,
+      );
+      if (resolved != null) return resolved;
+    } catch (e) {
+      if (e is ApiException) rethrow;
+    }
+    final local = _users.where(
+      (u) => u.loginId.toLowerCase() == trimmed.toLowerCase() && u.role == role,
+    );
+    return local.isNotEmpty ? local.first.email : null;
+  }
+
+  Future<bool> _loginWithSupabase({
+    required UserRole role,
+    required String trimmed,
+    required String password,
+    required bool rememberMe,
+  }) async {
+    String? email;
+    try {
+      email = await _resolveEmailForLogin(trimmed, role);
+    } on ApiException catch (e) {
+      _errorMessage = e.message;
+      _isLoading = false;
+      notifyListeners();
+      return false;
+    }
+    if (email == null || email.isEmpty) {
+      _errorMessage = 'Account not found for selected role.';
+      _isLoading = false;
+      notifyListeners();
+      return false;
+    }
+
+    final authRes = await authService.signInWithPassword(
+      email: email,
+      password: password,
+    );
+    if (!authRes.isSuccess) {
+      _errorMessage = authRes.errorMessage ?? 'Supabase sign-in failed.';
+      _isLoading = false;
+      notifyListeners();
+      return false;
+    }
+
+    repository.setToken(authRes.accessToken);
+    try {
+      final profileUser = await repository.fetchProfile();
+      if (profileUser == null) {
+        await authService.signOut();
+        repository.setToken(null);
+        _errorMessage = 'User profile not found in backend database.';
+        _isLoading = false;
+        notifyListeners();
+        return false;
+      }
+      if (profileUser.role != role) {
+        await authService.signOut();
+        repository.setToken(null);
+        _errorMessage =
+            'This account belongs to ${profileUser.role.label}, not ${role.label}.';
+        _isLoading = false;
+        notifyListeners();
+        return false;
+      }
+      if (!profileUser.isActive) {
+        await authService.signOut();
+        repository.setToken(null);
+        _errorMessage = 'Account is currently Inactive. Contact Admin.';
+        _isLoading = false;
+        notifyListeners();
+        return false;
+      }
+      _currentUser = profileUser;
+      _backendConnected = true;
+      await _persistSession(rememberMe, profileUser);
+      await syncFromBackend();
+      _isLoading = false;
+      notifyListeners();
+      return true;
+    } on ApiException catch (e) {
+      await authService.signOut();
+      repository.setToken(null);
+      _errorMessage = e.message;
+      _isLoading = false;
+      notifyListeners();
+      return false;
+    } catch (_) {
+      await authService.signOut();
+      repository.setToken(null);
+      _errorMessage =
+          'Cannot reach FastAPI backend at ${repository.apiClient.baseUrl}. Start backend server on port 8080.';
+      _isLoading = false;
+      notifyListeners();
+      return false;
+    }
+  }
+
   Future<bool> login({
     required UserRole role,
     required String loginId,
@@ -332,6 +490,15 @@ class AppState extends ChangeNotifier {
       _isLoading = false;
       notifyListeners();
       return false;
+    }
+
+    if (authService.isActive) {
+      return _loginWithSupabase(
+        role: role,
+        trimmed: trimmed,
+        password: password,
+        rememberMe: rememberMe,
+      );
     }
 
     try {
@@ -417,6 +584,7 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    await authService.signOut();
     _currentUser = null;
     _backendConnected = false;
     repository.setToken(null);
@@ -473,7 +641,10 @@ class AppState extends ChangeNotifier {
     if (newPassword != confirmPassword) {
       return 'New password and confirmation do not match.';
     }
-    if (currentPassword != current.password && currentPassword != '••••••••') {
+    if (!authService.isActive &&
+        !_backendConnected &&
+        currentPassword != current.password &&
+        currentPassword != '••••••••') {
       return 'Current password is incorrect.';
     }
     final updated = current.copyWith(password: newPassword);
@@ -483,6 +654,10 @@ class AppState extends ChangeNotifier {
     notifyListeners();
 
     try {
+      if (authService.isActive) {
+        final supaErr = await authService.updatePassword(newPassword);
+        if (supaErr != null) return supaErr;
+      }
       if (_backendConnected) {
         await repository.changePassword(
           currentPassword: currentPassword,
@@ -1197,41 +1372,123 @@ class AppState extends ChangeNotifier {
     final draftSnap = parcelDraft;
     notifyListeners();
 
-    _enqueueSync(() async {
+    _enqueueSync(() => _syncParcelDraftToBackend(created, draftSnap));
+    return created;
+  }
+
+  Future<ParcelModel> _syncParcelDraftToBackend(
+    ParcelModel localCreated,
+    ParcelDraft draftSnap,
+  ) async {
+    final matchingHub = _hubs.cast<HubModel?>().firstWhere(
+          (h) => h?.name == draftSnap.destinationName,
+          orElse: () => null,
+        );
+    final server = await repository.createParcel({
+      'entryType': draftSnap.entryType,
+      'branchId': _resolveIntId(draftSnap.branchId),
+      'shopId': _resolveIntId(draftSnap.shopId),
+      'sourceName': draftSnap.sourceName,
+      'senderName': draftSnap.senderName,
+      'senderMobile': draftSnap.senderMobile,
+      'senderAddress': draftSnap.senderAddress,
+      'receiverName': draftSnap.receiverName,
+      'receiverMobile': draftSnap.receiverMobile,
+      'destinationType': draftSnap.destinationType,
+      'destinationName': draftSnap.destinationName,
+      'destinationAddress': draftSnap.destinationAddress,
+      'hubId': _resolveIntId(matchingHub?.id),
+      'productType': draftSnap.productType,
+      'description': draftSnap.description,
+      'quantity': draftSnap.quantity,
+      'weightKg': draftSnap.weightKg,
+      'dimensionsCm': draftSnap.dimensionsCm,
+      'category': draftSnap.category,
+      'collectorId': _resolveIntId(draftSnap.collectorId),
+    });
+    if (server == null) return localCreated;
+    _serverIds[localCreated.id] = server.id;
+    final idx = _parcels.indexWhere((p) => p.id == localCreated.id);
+    if (idx != -1) {
+      _parcels[idx] = server;
+    } else if (!_parcels.any((p) => p.id == server.id)) {
+      _parcels.insert(0, server);
+    }
+    if (_selectedParcelId == localCreated.id) _selectedParcelId = server.id;
+    notifyListeners();
+    return server;
+  }
+
+  /// Places an order and waits for the FastAPI + Supabase server record so the
+  /// displayed QR payload and Tracking ID match PostgreSQL immediately.
+  Future<ParcelModel> placeOrderAsync() async {
+    if (_backendConnected) {
+      await _mutationQueue;
+      final branch = _branches.firstWhere(
+        (b) => b.id == parcelDraft.branchId,
+        orElse: () => _branches.first,
+      );
+      final draftSnap = parcelDraft;
       final matchingHub = _hubs.cast<HubModel?>().firstWhere(
             (h) => h?.name == draftSnap.destinationName,
             orElse: () => null,
           );
-      final server = await repository.createParcel({
-        'entryType': draftSnap.entryType,
-        'branchId': _resolveIntId(draftSnap.branchId),
-        'shopId': _resolveIntId(draftSnap.shopId),
-        'sourceName': draftSnap.sourceName,
-        'senderName': draftSnap.senderName,
-        'senderMobile': draftSnap.senderMobile,
-        'senderAddress': draftSnap.senderAddress,
-        'receiverName': draftSnap.receiverName,
-        'receiverMobile': draftSnap.receiverMobile,
-        'destinationType': draftSnap.destinationType,
-        'destinationName': draftSnap.destinationName,
-        'destinationAddress': draftSnap.destinationAddress,
-        'hubId': _resolveIntId(matchingHub?.id),
-        'productType': draftSnap.productType,
-        'description': draftSnap.description,
-        'quantity': draftSnap.quantity,
-        'weightKg': draftSnap.weightKg,
-        'dimensionsCm': draftSnap.dimensionsCm,
-        'category': draftSnap.category,
-        'collectorId': _resolveIntId(draftSnap.collectorId),
-      });
-      if (server == null) return;
-      _serverIds[created.id] = server.id;
-      final idx = _parcels.indexWhere((p) => p.id == created.id);
-      if (idx != -1) _parcels[idx] = server;
-      if (_selectedParcelId == created.id) _selectedParcelId = server.id;
-      notifyListeners();
-    });
-    return created;
+      try {
+        final server = await repository.createParcel({
+          'entryType': draftSnap.entryType,
+          'branchId': _resolveIntId(branch.id),
+          'shopId': _resolveIntId(draftSnap.shopId),
+          'sourceName': draftSnap.sourceName,
+          'senderName': draftSnap.senderName,
+          'senderMobile': draftSnap.senderMobile,
+          'senderAddress': draftSnap.senderAddress,
+          'receiverName': draftSnap.receiverName,
+          'receiverMobile': draftSnap.receiverMobile,
+          'destinationType': draftSnap.destinationType,
+          'destinationName': draftSnap.destinationName,
+          'destinationAddress': draftSnap.destinationAddress,
+          'hubId': _resolveIntId(matchingHub?.id),
+          'productType': draftSnap.productType,
+          'description': draftSnap.description,
+          'quantity': draftSnap.quantity,
+          'weightKg': draftSnap.weightKg,
+          'dimensionsCm': draftSnap.dimensionsCm,
+          'category': draftSnap.category,
+          'collectorId': _resolveIntId(draftSnap.collectorId),
+        });
+        if (server != null) {
+          _parcels.removeWhere((p) => p.id == server.id);
+          _parcels.insert(0, server);
+          _selectedParcelId = server.id;
+          final shortTime = DateFormat('hh:mm a').format(DateTime.now());
+          final ts = DateTime.now().millisecondsSinceEpoch;
+          final mgrName = _currentUser?.name ?? 'Karthik R.';
+          _notifications.insertAll(0, [
+            NotificationModel(
+              id: 'n_col_$ts',
+              targetRole: UserRole.collector,
+              title: 'New order assigned',
+              subtitle: '${server.trackingId} • Mgr: $mgrName',
+              timestamp: shortTime,
+              category: 'assigned',
+              trackingId: server.trackingId,
+            ),
+            NotificationModel(
+              id: 'n_mgr_$ts',
+              targetRole: UserRole.manager,
+              title: 'Order placed & QR ready',
+              subtitle: '${server.trackingId} • ${draftSnap.senderName}',
+              timestamp: shortTime,
+              category: 'qr',
+              trackingId: server.trackingId,
+            ),
+          ]);
+          notifyListeners();
+          return server;
+        }
+      } catch (_) {}
+    }
+    return placeOrderFromDraft();
   }
 
   ParcelModel? findParcelByCodeOrTracking(String query) {
@@ -1243,11 +1500,15 @@ class AppState extends ChangeNotifier {
         clean = parts[1].trim().toUpperCase();
       }
     }
+    final trackMatch = RegExp(r'/TRACK/([A-Z0-9_-]{8,64})/?$').firstMatch(clean);
+    final tokenFromUrl = trackMatch?.group(1);
     for (final p in _parcels) {
+      final upperPayload = p.qrPayload.toUpperCase();
       if (p.trackingId.toUpperCase() == clean ||
           p.trackingId.replaceFirst('#', '').toUpperCase() == clean ||
           p.parcelCode.toUpperCase() == clean ||
-          p.qrPayload.toUpperCase() == query.trim().toUpperCase()) {
+          upperPayload == query.trim().toUpperCase() ||
+          (tokenFromUrl != null && upperPayload.endsWith('/$tokenFromUrl'))) {
         return p;
       }
     }

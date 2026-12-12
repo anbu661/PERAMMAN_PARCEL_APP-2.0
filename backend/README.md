@@ -17,9 +17,25 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-# Edit .env and set DATABASE_URL, SESSION_SECRET, and optional SEED_INITIAL_PASSWORD
+# Edit .env and set the Supabase database connection values, SESSION_SECRET,
+# and optional SEED_INITIAL_PASSWORD. Never commit .env.
+# On a new, empty Supabase public schema, create the app schema explicitly:
+python migrate.py
+# Then run migrations/001_supabase_auth.sql in Supabase SQL Editor as postgres.
 uvicorn main:app --host 0.0.0.0 --port 8080 --reload
 ```
+
+`migrate.py` creates the 10 tables defined in `models.py`; it refuses to run if any
+of those application tables already exist. It does not import data or alter an
+existing schema. Do not run `database/01_schema.sql` for this backend: that script
+defines a separate 30-table design. The FastAPI process no longer creates or alters
+tables at startup; prepare the target schema before starting the API. The optional
+`SOURCE_DATABASE_URL` is only a placeholder for a future, separately verified data
+migration; no source database is accessed by `migrate.py`.
+
+The security SQL denies direct table access to Supabase `anon` and `authenticated`
+roles and enables RLS without client policies. FastAPI must use the configured
+private database connection and enforce Admin/Manager/Collector authorization.
 
 Then run your Flutter app with no code edits:
 - **Android Emulator** (uses default `http://10.0.2.2:8080` automatically):

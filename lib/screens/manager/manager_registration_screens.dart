@@ -1272,16 +1272,29 @@ class ManagerConfirmParcelScreen extends StatefulWidget {
 class _ManagerConfirmParcelScreenState
     extends State<ManagerConfirmParcelScreen> {
   ParcelModel? _placed;
+  bool _placing = false;
 
-  void _placeOrder() {
-    final p = context.read<AppState>().placeOrderFromDraft();
-    setState(() => _placed = p);
+  Future<void> _placeOrder() async {
+    if (_placing) return;
+    setState(() => _placing = true);
+    final p = await context.read<AppState>().placeOrderAsync();
+    if (!mounted) return;
+    setState(() {
+      _placed = p;
+      _placing = false;
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
     final d = state.parcelDraft;
+    final placed = _placed == null
+        ? null
+        : state.allParcels.firstWhere(
+            (p) => p.id == _placed!.id || p.trackingId == _placed!.trackingId,
+            orElse: () => _placed!,
+          );
 
     return Scaffold(
       backgroundColor: AppColors.surface,
@@ -1295,7 +1308,7 @@ class _ManagerConfirmParcelScreenState
                 children: [
                   const _ParcelRegistrationStepper(currentStep: 4),
                   const SizedBox(height: 16),
-                  if (_placed == null) ...[
+                  if (placed == null) ...[
                     StitchCard(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1364,8 +1377,9 @@ class _ManagerConfirmParcelScreenState
                     ),
                     const SizedBox(height: 16),
                     PrimaryButton(
-                      label: 'PLACE ORDER',
+                      label: _placing ? 'PLACING ORDER...' : 'PLACE ORDER',
                       icon: Icons.qr_code_2,
+                      isLoading: _placing,
                       onPressed: _placeOrder,
                     ),
                     const SizedBox(height: 10),
@@ -1419,11 +1433,11 @@ class _ManagerConfirmParcelScreenState
                             child: Column(
                               children: [
                                 QrImageView(
-                                  data: _placed!.qrPayload,
+                                  data: placed.qrPayload,
                                   size: 132,
                                 ),
                                 const SizedBox(height: 8),
-                                Text(_placed!.trackingId,
+                                Text(placed.trackingId,
                                     style: AppTypography.monoMd(
                                         color: AppColors.primary)),
                               ],

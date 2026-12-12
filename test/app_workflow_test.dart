@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
@@ -5,12 +6,98 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:peramman_parcel_app/app.dart';
 import 'package:peramman_parcel_app/core/constants/app_routes.dart';
 import 'package:peramman_parcel_app/data/models/models.dart';
+import 'package:peramman_parcel_app/data/repositories/parcel_repository.dart';
+import 'package:peramman_parcel_app/data/seed/initial_seed_data.dart';
+import 'package:peramman_parcel_app/data/services/api_client.dart';
+import 'package:peramman_parcel_app/data/services/supabase_auth_service.dart';
 import 'package:peramman_parcel_app/screens/admin/admin_branch_wizard_screens.dart';
 import 'package:peramman_parcel_app/screens/admin/admin_branches_screen.dart';
 import 'package:peramman_parcel_app/screens/manager/manager_dashboard_screen.dart';
 import 'package:peramman_parcel_app/screens/manager/manager_registration_screens.dart';
 import 'package:peramman_parcel_app/state/app_state.dart';
 import 'package:peramman_parcel_app/widgets/common_widgets.dart';
+
+class _FakeSupabaseAuthService extends SupabaseAuthService {
+  final _ctrl = StreamController<SupabaseSessionEvent>.broadcast();
+  bool _hasSession = false;
+  String? _token;
+
+  @override
+  bool get isActive => true;
+
+  @override
+  bool get hasValidSession => _hasSession;
+
+  @override
+  String? get currentAccessToken => _token;
+
+  @override
+  Stream<SupabaseSessionEvent> get onAuthStateChange => _ctrl.stream;
+
+  @override
+  Future<SupabaseAuthResult> signInWithPassword({
+    required String email,
+    required String password,
+  }) async {
+    _hasSession = true;
+    _token = 'eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1dWlkIn0.sig';
+    _ctrl.add(SupabaseSessionEvent(
+      type: SupabaseSessionEventType.signedIn,
+      accessToken: _token,
+    ));
+    return SupabaseAuthResult(accessToken: _token);
+  }
+
+  @override
+  Future<void> signOut() async {
+    _hasSession = false;
+    _token = null;
+    _ctrl.add(const SupabaseSessionEvent(
+      type: SupabaseSessionEventType.signedOut,
+    ));
+  }
+
+  void emitRemoteSignOut() {
+    _hasSession = false;
+    _token = null;
+    _ctrl.add(const SupabaseSessionEvent(
+      type: SupabaseSessionEventType.signedOut,
+    ));
+  }
+
+  void dispose() {
+    _ctrl.close();
+  }
+}
+
+class _FakeParcelRepository extends ParcelRepository {
+  _FakeParcelRepository(super.apiClient, this._profileUser);
+
+  final AppUser _profileUser;
+
+  @override
+  Future<String?> resolveLoginEmail({
+    required String loginId,
+    required UserRole role,
+  }) async =>
+      _profileUser.email;
+
+  @override
+  Future<AppUser?> fetchProfile() async => token == null ? null : _profileUser;
+
+  @override
+  Future<SyncSnapshot> fetchInitialSync() async => SyncSnapshot(
+        branches: InitialSeedData.branches(),
+        users: InitialSeedData.users(),
+        shops: InitialSeedData.shops(),
+        hubs: InitialSeedData.hubs(),
+        receivers: InitialSeedData.receivers(),
+        pricing: null,
+        messageTemplates: InitialSeedData.messageTemplates(),
+        parcels: InitialSeedData.parcels(),
+        notifications: InitialSeedData.notifications(),
+      );
+}
 
 void main() {
   setUp(() {
@@ -478,5 +565,64 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Step 2 Manager'), findsOneWidget);
     expect(state.branches.length, initialCount);
+  });
+
+  testWidgets(
+      'Supabase Auth enforces JWT session, role-based protected routes, and signOut redirect',
+      (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final managerUser =
+        InitialSeedData.users().firstWhere((u) => u.role == UserRole.manager);
+    final apiClient = ApiClient(baseUrl: 'http://localhost:8080');
+    final fakeAuth = _FakeSupabaseAuthService();
+    final fakeRepo = _FakeParcelRepository(apiClient, managerUser);
+    addTearDown(fakeAuth.dispose);
+
+    final state = AppState(
+      apiClient: apiClient,
+      repository: fakeRepo,
+      authService: fakeAuth,
+    );
+    addTearDown(state.dispose);
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider<AppState>.value(
+        value: state,
+        child: const PerammanParcelApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Unauthenticated navigation to protected Admin route redirects to Login.
+    final nav = tester.state<NavigatorState>(find.byType(Navigator));
+    nav.pushNamed(AppRoutes.adminDashboard);
+    await tester.pumpAndSettle();
+    expect(find.text('Welcome Back!'), findsOneWidget);
+
+    // Sign in as Manager via Supabase Auth (resolves Login ID -> email -> JWT -> FastAPI profile).
+    final loggedIn = await state.login(
+      role: UserRole.manager,
+      loginId: managerUser.loginId,
+      password: 'Peramman@123',
+    );
+    expect(loggedIn, isTrue);
+    expect(state.isAuthenticated, isTrue);
+    expect(apiClient.token, 'eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1dWlkIn0.sig');
+
+    // Manager can open protected Manager route, but Admin route is denied -> Manager Dashboard.
+    nav.pushNamed(AppRoutes.adminDashboard);
+    await tester.pumpAndSettle();
+    expect(find.text('Hi, Manager!'), findsOneWidget);
+
+    // Remote Supabase signOut clears protected stack back to LoginScreen.
+    fakeAuth.emitRemoteSignOut();
+    await tester.pumpAndSettle();
+    expect(state.isAuthenticated, isFalse);
+    expect(apiClient.token, isNull);
+    expect(find.text('Welcome Back!'), findsOneWidget);
   });
 }

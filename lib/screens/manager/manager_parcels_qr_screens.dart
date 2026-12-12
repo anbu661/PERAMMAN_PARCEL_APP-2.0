@@ -416,8 +416,19 @@ class _ManagerQrScannerScreenState extends State<ManagerQrScannerScreen> {
     super.initState();
     if (_cameraSupported) {
       _scannerCtrl = MobileScannerController(
-        detectionSpeed: DetectionSpeed.noDuplicates,
+        facing: CameraFacing.back,
+        formats: const [BarcodeFormat.qrCode],
+        detectionSpeed: DetectionSpeed.normal,
+        detectionTimeoutMs: 1000,
+        autoStart: false,
       );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        Future<void>.delayed(const Duration(milliseconds: 250), () {
+          if (mounted) {
+            _scannerCtrl?.start();
+          }
+        });
+      });
     }
   }
 

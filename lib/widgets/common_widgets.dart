@@ -848,27 +848,62 @@ class _QrCameraViewfinderState extends State<QrCameraViewfinder> {
     }
   }
 
-  Widget _fallbackView(String message) {
+  Future<void> _retryCamera() async {
+    final ctrl = widget.controller;
+    if (ctrl == null) return;
+    try {
+      await ctrl.stop();
+    } catch (_) {}
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    if (!mounted) return;
+    try {
+      await ctrl.start();
+    } catch (_) {}
+  }
+
+  Widget _fallbackView(String message, {bool showRetry = false}) {
     return Container(
-      padding: const EdgeInsets.all(18),
+      padding: const EdgeInsets.all(14),
       color: AppColors.darkSurfaceContainer,
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Container(
-            height: 2,
-            width: double.infinity,
-            color: AppColors.darkPrimary.withValues(alpha: 0.75),
+      child: Center(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                height: 2,
+                width: double.infinity,
+                color: AppColors.darkPrimary.withValues(alpha: 0.75),
+              ),
+              const SizedBox(height: 12),
+              const Icon(Icons.qr_code_2, size: 42, color: AppColors.darkPrimary),
+              const SizedBox(height: 8),
+              Text(
+                message,
+                textAlign: TextAlign.center,
+                style: AppTypography.bodySm(color: AppColors.darkOnSurfaceVariant),
+              ),
+              if (showRetry && widget.controller != null) ...[
+                const SizedBox(height: 10),
+                TextButton.icon(
+                  onPressed: _retryCamera,
+                  icon: const Icon(Icons.refresh, size: 16),
+                  label: const Text('Retry Camera'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: AppColors.darkPrimary,
+                    backgroundColor: AppColors.darkSurfaceContainerHigh,
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(9999),
+                    ),
+                  ),
+                ),
+              ],
+            ],
           ),
-          const SizedBox(height: 16),
-          const Icon(Icons.qr_code_2, size: 52, color: AppColors.darkPrimary),
-          const SizedBox(height: 12),
-          Text(
-            message,
-            textAlign: TextAlign.center,
-            style: AppTypography.bodySm(color: AppColors.darkOnSurfaceVariant),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -892,9 +927,16 @@ class _QrCameraViewfinderState extends State<QrCameraViewfinder> {
               MobileScanner(
                 controller: widget.controller,
                 onDetect: _handleCapture,
-                errorBuilder: (_, error, __) => _fallbackView(
-                  '${widget.subtitle}\n(${error.errorCode.name} — use manual QR / Tracking ID below)',
-                ),
+                errorBuilder: (_, error, __) {
+                  final detail = error.errorDetails?.message?.trim();
+                  final reason = (detail != null && detail.isNotEmpty)
+                      ? '${error.errorCode.name}: $detail'
+                      : error.errorCode.name;
+                  return _fallbackView(
+                    '${widget.subtitle}\n($reason)',
+                    showRetry: true,
+                  );
+                },
                 placeholderBuilder: (_, __) => _fallbackView(widget.subtitle),
               )
             else

@@ -1,16 +1,28 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 /// REST API client for the shared Peramman Parcel Service backend.
 /// Configure baseUrl at build time via:
 ///   flutter run --dart-define=API_BASE_URL=http://10.0.2.2:8080
 class ApiClient {
-  ApiClient({String? baseUrl})
-      : baseUrl = baseUrl ??
-            const String.fromEnvironment(
-              'API_BASE_URL',
-              defaultValue: 'http://10.0.2.2:8080',
-            );
+  ApiClient({String? baseUrl}) : baseUrl = baseUrl ?? _resolveDefaultBaseUrl();
+
+  static String _resolveDefaultBaseUrl() {
+    const configured = String.fromEnvironment('API_BASE_URL');
+    if (configured.isNotEmpty && (!kIsWeb || !configured.contains('10.0.2.2'))) {
+      return configured;
+    }
+    if (kIsWeb) {
+      if (Uri.base.hasAuthority && Uri.base.scheme.startsWith('http')) {
+        return Uri.base.port == 8080
+            ? Uri.base.origin
+            : '${Uri.base.scheme}://${Uri.base.host}:8080';
+      }
+      return 'http://127.0.0.1:8080';
+    }
+    return 'http://10.0.2.2:8080';
+  }
 
   final String baseUrl;
   String? _token;
@@ -46,14 +58,14 @@ class ApiClient {
     final res = await http
         .post(Uri.parse('$baseUrl$path'),
             headers: _headers, body: jsonEncode(body))
-        .timeout(const Duration(seconds: 4));
+        .timeout(const Duration(seconds: 10));
     return _decode(res);
   }
 
   Future<Map<String, dynamic>> get(String path) async {
     final res = await http
         .get(Uri.parse('$baseUrl$path'), headers: _headers)
-        .timeout(const Duration(seconds: 4));
+        .timeout(const Duration(seconds: 10));
     return _decode(res);
   }
 
@@ -62,7 +74,7 @@ class ApiClient {
     final res = await http
         .put(Uri.parse('$baseUrl$path'),
             headers: _headers, body: jsonEncode(body))
-        .timeout(const Duration(seconds: 4));
+        .timeout(const Duration(seconds: 10));
     return _decode(res);
   }
 
@@ -71,14 +83,14 @@ class ApiClient {
     final res = await http
         .patch(Uri.parse('$baseUrl$path'),
             headers: _headers, body: jsonEncode(body))
-        .timeout(const Duration(seconds: 4));
+        .timeout(const Duration(seconds: 10));
     return _decode(res);
   }
 
   Future<Map<String, dynamic>> delete(String path) async {
     final res = await http
         .delete(Uri.parse('$baseUrl$path'), headers: _headers)
-        .timeout(const Duration(seconds: 4));
+        .timeout(const Duration(seconds: 10));
     return _decode(res);
   }
 }
